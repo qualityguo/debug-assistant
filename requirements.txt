@@ -1,0 +1,2 @@
+PyQt6>=6.12
+pyserial>=3.5

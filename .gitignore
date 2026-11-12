@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# ZCode 会话目录
+.zcode/
+
+# 虚拟环境
+.venv/
+venv/
