@@ -2,12 +2,14 @@
 """主窗口 UI"""
 
 from datetime import datetime
+import os
 
+import codecs
 import serial
 import serial.tools.list_ports
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QCloseEvent, QFontDatabase, QKeySequence, QShortcut, QTextCursor
+from PyQt6.QtCore import QPoint, QSettings, QSize, Qt, QTimer
+from PyQt6.QtGui import QCloseEvent, QFontDatabase, QKeySequence, QPainter, QPixmap, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -16,19 +18,24 @@ from PyQt6.QtWidgets import (
     QFrame,
     QGridLayout,
     QGroupBox,
+    QLineEdit,
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
+    QDialog,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
-from .hex_utils import parse_hex_text, to_hex_display
+from .hex_utils import checksum_bytes, parse_escapes, parse_hex_text, to_hex_display
 from .worker import SerialWorker
 
 BAUD_RATES = ["1200", "2400", "4800", "9600", "19200", "38400", "57600",
@@ -59,7 +66,12 @@ BTN_DANGER_STYLE = ("QPushButton#primary { background:#e5484d; }"
 STYLE = """
 /* ---------- 全局 ---------- */
 QMainWindow, QStatusBar { background: #f2f4f8; }
-QStatusBar { color: #8a93a3; }
+QStatusBar {
+    color: #8a93a3;
+    font-size: 12px;
+    min-height: 20px;
+    max-height: 22px;
+}
 QLabel { color: #333333; }
 
 /* ---------- 卡片 ---------- */
@@ -70,17 +82,19 @@ QGroupBox, QFrame#card {
 }
 QGroupBox {
     margin-top: 4px;
-    padding: 20px 0px 8px 0px;  /* 左右留默认边距,避免叠加撑破窄栏 */
+    padding: 15px 0px 4px 0px;  /* 左右留默认边距,避免叠加撑破窄栏 */
 }
 QGroupBox::title {
     subcontrol-origin: border;
     subcontrol-position: top left;
     left: 12px;
-    top: 6px;
+    top: 4px;
     color: #98a2b3;
     font-weight: 600;
 }
 QScrollArea { background: transparent; border: none; }
+QSplitter::handle { background: transparent; }
+QSplitter::handle:hover { background: #dfe6f0; border-radius: 3px; }
 
 /* ---------- 输入控件 ---------- */
 QPlainTextEdit, QSpinBox {
@@ -128,17 +142,36 @@ QComboBox QAbstractItemView {
 }
 
 /* ---------- 复选框 ---------- */
-QCheckBox { color: #333333; spacing: 6px; }
+QCheckBox { color: #333333; spacing: 4px; }
 QCheckBox::indicator {
     width: 16px;
     height: 16px;
     border: 1px solid #c6cedb;
-    border-radius: 4px;
     background: #ffffff;
 }
 QCheckBox::indicator:hover { border-color: #1a73e8; }
-QCheckBox::indicator:checked { background: #1a73e8; border-color: #1a73e8; }
+/* 复选框:方形,选中铺满绿色并显示白色对钩(对钩为运行时生成的 PNG) */
+QCheckBox::indicator:checked {
+    background: #34a853;
+    border-color: #34a853;
+    image: url("__CHECK_URL__");
+}
 QCheckBox::indicator:disabled { background: #eef1f6; border-color: #d5dae2; }
+QRadioButton { color: #333333; spacing: 4px; }
+QRadioButton::indicator {
+    width: 16px;
+    height: 16px;
+    border: 1px solid #c6cedb;
+    border-radius: 8px;
+    background: #ffffff;
+}
+QRadioButton::indicator:hover { border-color: #1a73e8; }
+QRadioButton::indicator:checked {
+    border: 1px solid #1a73e8;
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
+                stop:0 #1a73e8, stop:0.5 #1a73e8, stop:0.6 #ffffff, stop:1 #ffffff);
+}
+QRadioButton::indicator:disabled { background: #eef1f6; border-color: #d5dae2; }
 
 /* ---------- 按钮 ---------- */
 QPushButton {
@@ -165,12 +198,19 @@ QPushButton#primary:pressed { background: #1557b0; color: #ffffff; }
 QPushButton#primary:disabled { background: #a9c8f5; color: #eef4ff; }
 
 /* ---------- 计数标签 ---------- */
+QLabel#pane_title { color: #5b6472; font-size: 12px; font-weight: 600; }
 QLabel#counter {
     color: #5a6472;
     background: #f2f4f8;
     border-radius: 4px;
-    padding: 2px 10px;
+    padding: 1px 6px;
+    font-size: 11px;
     font-family: "DejaVu Sans Mono", "Courier New", monospace;
+}
+QPushButton#small_btn {
+    font-size: 11px;
+    padding: 1px 8px;
+    min-height: 16px;
 }
 
 /* ---------- 滚动条 ---------- */
@@ -185,6 +225,27 @@ QScrollBar::handle:horizontal:hover { background: #a8b3c5; }
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
 QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
 """
+
+
+def _make_check_png() -> str:
+    """生成白色对钩 PNG(QSS 的 image 不能内联绘图,需落盘文件),返回路径"""
+    import tempfile
+
+    pm = QPixmap(16, 16)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = p.pen()
+    pen.setColor(Qt.GlobalColor.white)
+    pen.setWidth(2)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.drawPolyline(*[QPoint(x, y) for x, y in ((4, 9), (7, 12), (13, 5))])
+    p.end()
+    path = os.path.join(tempfile.gettempdir(), "serial_assistant_check.png")
+    pm.save(path, "PNG")
+    return path
 
 
 class PortCombo(QComboBox):
@@ -211,16 +272,29 @@ class SerialAssistant(QMainWindow):
         self.rx_count = 0
         self.tx_count = 0
         self._last_port_count = None  # 上次扫描到的串口数量,用于去重提示
+        self._log_file = None  # "记录"勾选时打开的接收帧日志文件
+        self._log_kind = "data"  # 记录文件类型:data=纯数据 / log=时间戳+方向+字符集
+        self._send_file_path = None  # 文件数据源勾选时选择的目标文件
+        self.rx_encoding = "gbk"   # 接收框右键可切的字符集,默认 ASCII(GBK)
+        self.tx_encoding = "gbk"   # 发送框独立设置,默认 ASCII(GBK)
+        self._rx_decoder = codecs.getincrementaldecoder("gbk")(errors="replace")  # 跨包解码
 
         self.setWindowTitle("串口助手")
         self.resize(940, 660)
         self.setMinimumSize(660, 440)  # 低于此尺寸时侧栏滚动、收发区收缩,控件不变形
+        self.settings = QSettings("serial-assistant", "serial-assistant")  # 记忆窗口大小
 
         self._build_ui()
+        self._restore_window_state()
         self.refresh_ports()
 
         self.autosend_timer = QTimer(self)
         self.autosend_timer.timeout.connect(self.do_send)
+
+        # 自动换行:接收停止 N ms 后补一个换行,把连续收到的数据分成一帧一行
+        self.wrap_timer = QTimer(self)
+        self.wrap_timer.setSingleShot(True)
+        self.wrap_timer.timeout.connect(self._wrap_newline)
 
         send_shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
         send_shortcut.activated.connect(self.do_send)
@@ -230,7 +304,7 @@ class SerialAssistant(QMainWindow):
     def _build_ui(self):
         root = QWidget()
         self.setCentralWidget(root)
-        self.setStyleSheet(STYLE)
+        self.setStyleSheet(STYLE.replace("__CHECK_URL__", _make_check_png()))
         body = QHBoxLayout(root)
         body.setContentsMargins(12, 12, 12, 12)
         body.setSpacing(12)
@@ -240,7 +314,7 @@ class SerialAssistant(QMainWindow):
     def _build_sidebar(self):
         """左侧设置栏:连接 / 接收设置 / 发送设置;窗口过矮时滚动,不挤压控件"""
         side = QWidget()
-        side.setFixedWidth(170)
+        side.setFixedWidth(220)  # 固定宽度:窗口变窄时压缩的是右侧收发区
         lay = QVBoxLayout(side)
         lay.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
@@ -250,7 +324,7 @@ class SerialAssistant(QMainWindow):
         inner = QWidget()
         inner_lay = QVBoxLayout(inner)
         inner_lay.setContentsMargins(0, 0, 0, 0)
-        inner_lay.setSpacing(8)
+        inner_lay.setSpacing(6)
         inner_lay.addWidget(self._build_connection_group())
         inner_lay.addWidget(self._build_receive_options_group())
         inner_lay.addWidget(self._build_send_options_group())
@@ -260,24 +334,26 @@ class SerialAssistant(QMainWindow):
         return side
 
     def _build_panes(self):
-        """右侧收发面板:上方接收区(占主要空间),下方发送区"""
-        panes = QWidget()
-        lay = QVBoxLayout(panes)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(12)
-        lay.addWidget(self._build_receive_pane(), stretch=1)
-        lay.addWidget(self._build_send_pane())
-        return panes
+        """右侧收发面板:垂直分隔条隔开,窗口变高变低时两窗格按比例伸缩,也可拖动调整"""
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.setChildrenCollapsible(False)  # 任一窗格不允许被拖没
+        splitter.setHandleWidth(8)
+        splitter.addWidget(self._build_receive_pane())
+        splitter.addWidget(self._build_send_pane())
+        splitter.setStretchFactor(0, 7)  # 默认约 3.5:1,窗口尺寸变化时按此比例伸缩
+        splitter.setStretchFactor(1, 2)
+        splitter.setSizes([460, 135])
+        self.splitter = splitter
+        return splitter
 
     def _build_connection_group(self):
         box = QGroupBox("连接")
         grid = QGridLayout(box)
-        grid.setVerticalSpacing(4)
+        grid.setVerticalSpacing(2)
 
         self.port_combo = PortCombo(refresh=self.refresh_ports, popup_width=300)
 
         self.baud_combo = QComboBox()
-        self.baud_combo.setEditable(True)
         self.baud_combo.addItems(BAUD_RATES)
         self.baud_combo.setCurrentText("115200")
 
@@ -330,37 +406,69 @@ class SerialAssistant(QMainWindow):
     def _build_receive_options_group(self):
         box = QGroupBox("接收设置")
         grid = QGridLayout(box)
-        grid.setVerticalSpacing(4)
+        grid.setVerticalSpacing(2)
 
-        self.hex_display_check = QCheckBox("十六进制显示")
-        self.timestamp_check = QCheckBox("显示时间戳")
-        self.timestamp_check.setChecked(True)
-        self.pause_check = QCheckBox("暂停显示")
-        grid.addWidget(self.hex_display_check, 0, 0)
-        grid.addWidget(self.timestamp_check, 1, 0)
-        grid.addWidget(self.pause_check, 2, 0)
+        self.rx_ascii_radio = QRadioButton("ASCII")
+        self.rx_hex_radio = QRadioButton("HEX")
+        self.rx_ascii_radio.setChecked(True)
+        self.wrap_check = QCheckBox("自动换行")
+        self.wrap_check.setObjectName("wrap_check")  # QSS 单独染绿
+        self.wrap_interval_edit = QLineEdit("200")
+        self.wrap_interval_edit.setFixedWidth(56)
+        self.wrap_interval_edit.setToolTip("换行等待时间(毫秒)")
+        self.wrap_interval_edit.setEnabled(False)
+        self.wrap_check.toggled.connect(self.wrap_interval_edit.setEnabled)
+        self.timestamp_check = QCheckBox("日志模式")  # 前缀:时间戳+收发方向+字符集
+        self.record_check = QCheckBox("记录")  # 勾选后选数据文件或日志文件落盘
+        self.record_check.toggled.connect(self.on_record_toggled)
+        self.pause_check = QCheckBox("暂停显示")  # 勾选后不再接收数据
+        self.lock_check = QCheckBox("锁定")  # 勾选后数据日志不自动滚动到底部
+        grid.addWidget(self.rx_ascii_radio, 0, 0)
+        grid.addWidget(self.rx_hex_radio, 0, 1)
+        grid.addWidget(self.wrap_check, 1, 0)
+        grid.addWidget(self.wrap_interval_edit, 1, 1, Qt.AlignmentFlag.AlignLeft)
+        grid.addWidget(self.timestamp_check, 2, 0)
+        grid.addWidget(self.record_check, 2, 1, Qt.AlignmentFlag.AlignLeft)
+        grid.addWidget(self.pause_check, 3, 0)
+        grid.addWidget(self.lock_check, 3, 1, Qt.AlignmentFlag.AlignLeft)
         grid.setColumnStretch(0, 1)
+        grid.setColumnMinimumWidth(1, 110)  # 与发送设置的第二列对齐
         return box
 
     def _build_send_options_group(self):
         box = QGroupBox("发送设置")
         grid = QGridLayout(box)
-        grid.setVerticalSpacing(4)
+        grid.setVerticalSpacing(2)
 
-        self.hex_send_check = QCheckBox("十六进制发送")
-        self.newline_check = QCheckBox("发送新行(\\r\\n)")
-        self.autosend_check = QCheckBox("自动发送")
+        self.tx_ascii_radio = QRadioButton("ASCII")
+        self.tx_hex_radio = QRadioButton("HEX")
+        self.tx_ascii_radio.setChecked(True)
+        self.escape_check = QCheckBox("解析转义")  # \\n 等转义符解析成对应字节发送
+        self.file_check = QCheckBox("文件数据源")  # 勾选后选文件,发送文件内容
+        self.file_check.toggled.connect(self.on_send_file_toggled)
+        self.newline_check = QCheckBox("自动回车")
+        self.checksum_check = QCheckBox("自动校验")
+        self.checksum_combo = QComboBox()
+        self.checksum_combo.addItems(["累加和(SUM8)", "异或(XOR)", "CRC16(Modbus)", "自定义"])
+        self.checksum_combo.setEnabled(False)
+        self.checksum_check.toggled.connect(self.checksum_combo.setEnabled)
+        self.autosend_check = QCheckBox("循环发送")
         self.autosend_check.toggled.connect(self.on_autosend_toggled)
-        self.interval_spin = QSpinBox()
-        self.interval_spin.setRange(10, 3600_000)
-        self.interval_spin.setValue(1000)
-        self.interval_spin.setSuffix(" ms")
-        self.interval_spin.valueChanged.connect(self.on_interval_changed)
-        grid.addWidget(self.hex_send_check, 0, 0)
-        grid.addWidget(self.newline_check, 1, 0)
-        grid.addWidget(self.autosend_check, 2, 0)
-        grid.addWidget(self.interval_spin, 3, 0)
+        self.interval_edit = QLineEdit("3000")  # 循环周期 ms,不带单位显示
+        self.interval_edit.setFixedWidth(56)
+        self.interval_edit.setToolTip("循环发送周期(毫秒)")
+        self.interval_edit.setEnabled(False)
+        self.autosend_check.toggled.connect(self.interval_edit.setEnabled)
+        grid.addWidget(self.tx_ascii_radio, 0, 0)
+        grid.addWidget(self.tx_hex_radio, 0, 1)
+        grid.addWidget(self.escape_check, 1, 0)
+        grid.addWidget(self.file_check, 1, 1, Qt.AlignmentFlag.AlignLeft)
+        grid.addWidget(self.newline_check, 2, 0)
+        grid.addWidget(self.checksum_check, 2, 1, Qt.AlignmentFlag.AlignLeft)
+        grid.addWidget(self.autosend_check, 3, 0)
+        grid.addWidget(self.interval_edit, 3, 1, Qt.AlignmentFlag.AlignLeft)
         grid.setColumnStretch(0, 1)
+        grid.setColumnMinimumWidth(1, 110)  # 与接收设置的第二列对齐
         return box
 
     def _build_receive_pane(self):
@@ -370,22 +478,15 @@ class SerialAssistant(QMainWindow):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
 
-        strip = QHBoxLayout()
-        clear_btn = QPushButton("清空接收")
-        clear_btn.clicked.connect(self.receive_edit_clear)
-        save_btn = QPushButton("保存数据")
-        save_btn.clicked.connect(self.save_receive)
-        self.rx_label = QLabel("RX: 0 字节")
-        self.rx_label.setObjectName("counter")
-        strip.addWidget(clear_btn)
-        strip.addWidget(save_btn)
-        strip.addStretch()
-        strip.addWidget(self.rx_label)
-        lay.addLayout(strip)
+        title = QLabel("数据日志")
+        title.setObjectName("pane_title")
+        lay.addWidget(title)
 
         self.receive_edit = QPlainTextEdit()
         self.receive_edit.setReadOnly(True)
         self.receive_edit.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.receive_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.receive_edit.customContextMenuRequested.connect(self._show_rx_menu)
         self.receive_edit.setMinimumHeight(60)
         lay.addWidget(self.receive_edit, stretch=1)
         return card
@@ -397,24 +498,38 @@ class SerialAssistant(QMainWindow):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
 
+        title = QLabel("数据发送")
+        title.setObjectName("pane_title")
+        lay.addWidget(title)
+
         row = QHBoxLayout()
         self.send_edit = QPlainTextEdit()
         self.send_edit.setPlaceholderText("输入要发送的内容,Ctrl+Enter 发送")
         self.send_edit.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
-        self.send_edit.setFixedHeight(76)
+        self.send_edit.setMinimumHeight(76)  # 拖动分隔条时可继续增高
+        self.send_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.send_edit.customContextMenuRequested.connect(self._show_tx_menu)
         self.send_btn = QPushButton("发送")
         self.send_btn.setObjectName("primary")
         self.send_btn.setFixedWidth(96)
+        self.send_btn.setEnabled(False)  # 打开串口后才可点击
         self.send_btn.clicked.connect(self.do_send)
         row.addWidget(self.send_edit, stretch=1)
         row.addWidget(self.send_btn)
         lay.addLayout(row)
 
-        strip = QHBoxLayout()
-        self.tx_label = QLabel("TX: 0 字节")
+        strip = QHBoxLayout()  # 数据发送区右下角:收发计数 + 清零
+        self.rx_label = QLabel("RX: 0")
+        self.rx_label.setObjectName("counter")
+        self.tx_label = QLabel("TX: 0")
         self.tx_label.setObjectName("counter")
+        clear_cnt_btn = QPushButton("清零")
+        clear_cnt_btn.setObjectName("small_btn")
+        clear_cnt_btn.clicked.connect(self.reset_counters)
         strip.addStretch()
+        strip.addWidget(self.rx_label)
         strip.addWidget(self.tx_label)
+        strip.addWidget(clear_cnt_btn)
         lay.addLayout(strip)
         return card
 
@@ -463,6 +578,7 @@ class SerialAssistant(QMainWindow):
         self.status_label.setText("● 已打开")
         self.status_label.setStyleSheet(STATUS_OPEN_STYLE)
         self.open_btn.setStyleSheet(BTN_DANGER_STYLE)  # 打开后按钮变红色(关闭操作)
+        self.send_btn.setEnabled(True)
         self.statusBar().showMessage(f"已打开 {self.ser.port} @ {self.ser.baudrate}", 3000)
 
     def close_port(self):
@@ -485,6 +601,7 @@ class SerialAssistant(QMainWindow):
         self.status_label.setText("● 已关闭")
         self.status_label.setStyleSheet(STATUS_CLOSED_STYLE)
         self.open_btn.setStyleSheet("")  # 恢复蓝色主按钮样式
+        self.send_btn.setEnabled(False)
 
     def on_serial_error(self, msg: str):
         self.close_port()
@@ -511,66 +628,221 @@ class SerialAssistant(QMainWindow):
     # ---------- 收发 ----------
 
     def on_rx(self, data: bytes):
+        if self.pause_check.isChecked():
+            return  # 暂停:不再接收数据
         self.rx_count += len(data)
         self._update_counters()
-        if self.pause_check.isChecked():
-            return
-        if self.hex_display_check.isChecked():
-            text = to_hex_display(data)
+        if self.rx_hex_radio.isChecked():
+            raw = to_hex_display(data)
         else:
-            text = data.decode("utf-8", errors="replace")
-        if self.timestamp_check.isChecked():
-            text = f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] {text}"
+            raw = self._rx_decoder.decode(data)  # 增量解码,半字符留到下包
+        text = self._log_prefix("RX", self.rx_encoding) + raw if self.timestamp_check.isChecked() else raw
+        self._write_log(raw, text)  # 记录文件按所选类型存纯数据或带前缀行
         self._append_receive(text)
+
+    def _log_prefix(self, direction: str, enc: str) -> str:
+        name = "GBK" if enc == "gbk" else "UTF8"
+        return f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] [{direction}][{name}] "
+
+    def _write_log(self, raw: str, prefixed: str):
+        f = self._log_file
+        if f is not None:
+            f.write((prefixed if self._log_kind == "log" else raw) + "\n")
+            f.flush()
+
+    def _log_prefix(self, direction: str, enc: str) -> str:
+        name = "GBK" if enc == "gbk" else "UTF8"
+        return f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] [{direction}][{name}] "
+
+    # ---------- 字符集右键菜单(接收框/发送框各自独立) ----------
+
+    def _encoding_submenu(self, parent, getter, setter) -> QMenu:
+        sub = QMenu("字符集编码", parent)
+        for label, enc in (("ASCII(GBK)", "gbk"), ("UTF8", "utf-8")):
+            act = sub.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(getter() == enc)
+            act.triggered.connect(lambda _, e=enc: setter(e))
+        return sub
+
+    def _show_rx_menu(self, pos):
+        menu = QMenu(self.receive_edit)
+        menu.addAction("清空", self.receive_edit_clear)
+        menu.addAction("全选", self.receive_edit.selectAll)
+        menu.addSeparator()
+        menu.addMenu(self._encoding_submenu(
+            menu, lambda: self.rx_encoding, lambda e: self._set_encoding("rx", e)))
+        menu.exec(self.receive_edit.mapToGlobal(pos))
+
+    def _show_tx_menu(self, pos):
+        menu = QMenu(self.send_edit)
+        menu.addAction("清空", lambda: self.send_edit.setPlainText(""))
+        menu.addAction("全选", self.send_edit.selectAll)
+        menu.addSeparator()
+        menu.addMenu(self._encoding_submenu(
+            menu, lambda: self.tx_encoding, lambda e: self._set_encoding("tx", e)))
+        menu.exec(self.send_edit.mapToGlobal(pos))
+
+    def _set_encoding(self, which: str, enc: str):
+        if which == "rx":
+            self.rx_encoding = enc
+            self._rx_decoder = codecs.getincrementaldecoder(enc)(errors="replace")
+        else:
+            self.tx_encoding = enc
+        name = "ASCII(GBK)" if enc == "gbk" else "UTF8"
+        side = "接收" if which == "rx" else "发送"
+        self.statusBar().showMessage(f"{side}字符集:{name}", 3000)
+
+    def on_record_toggled(self, checked: bool):
+        if checked:
+            # 先选文件类型:数据文件只存数据,日志文件存时间戳+方向+字符集+数据
+            box = QMessageBox(self)
+            box.setWindowTitle("记录")
+            box.setText("选择要保存的文件类型:")
+            data_btn = box.addButton("数据文件", QMessageBox.ButtonRole.YesRole)
+            log_btn = box.addButton("日志文件", QMessageBox.ButtonRole.NoRole)
+            box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is data_btn:
+                self._log_kind = "data"
+                default = "recv_data.log"
+            elif clicked is log_btn:
+                self._log_kind = "log"
+                default = "recv.log"
+            else:
+                self.record_check.setChecked(False)  # 取消则不勾选
+                return
+            path, _ = QFileDialog.getSaveFileName(
+                self, "保存位置", default, "日志文件 (*.log *.txt);;所有文件 (*)")
+            if not path:
+                self.record_check.setChecked(False)  # 取消选文件则不勾选
+                return
+            self._log_file = open(path, "a", encoding="utf-8", errors="replace")
+            kind = "数据文件" if self._log_kind == "data" else "日志文件"
+            self.statusBar().showMessage(f"记录中({kind}):{path}", 3000)
+        else:
+            if self._log_file is not None:
+                self._log_file.close()
+                self._log_file = None
+            self.statusBar().showMessage("已停止记录", 3000)
 
     def _append_receive(self, text: str):
         edit = self.receive_edit
+        locked = self.lock_check.isChecked()
+        sb = edit.verticalScrollBar()
+        scroll_pos = sb.value()  # 锁定时插入后恢复滚动位置,不自动跟随底部
         edit.moveCursor(QTextCursor.MoveOperation.End)
-        edit.insertPlainText(text + "\n")
+        if self.timestamp_check.isChecked():
+            edit.insertPlainText(text + "\n")  # 日志模式:带头的帧必是完整一行
+        elif self.wrap_check.isChecked():
+            edit.insertPlainText(text)  # 不立即换行,超时由 _wrap_newline 补
+            try:
+                ms = int(self.wrap_interval_edit.text().strip())
+                ms = max(10, min(ms, 3_600_000))
+            except ValueError:
+                ms = 200  # 文本框内容非法时用默认值
+            self.wrap_timer.start(ms)
+        else:
+            edit.insertPlainText(text + "\n")
         doc = edit.document()
         if doc.characterCount() > MAX_TEXT_LEN:  # 超限时裁掉前一半
             cursor = QTextCursor(doc)
             cursor.movePosition(QTextCursor.MoveOperation.Start)
             cursor.setPosition(doc.characterCount() // 2, QTextCursor.MoveMode.KeepAnchor)
             cursor.removeSelectedText()
+        if locked:
+            sb.setValue(scroll_pos)
+        else:
+            edit.moveCursor(QTextCursor.MoveOperation.End)  # 未锁定:一直滚到底部刷新
+
+    def _wrap_newline(self):
+        if self.pause_check.isChecked() or not self.wrap_check.isChecked():
+            return
+        if self.timestamp_check.isChecked():
+            return  # 日志模式每帧独立成行,不需要超时补换行
+        edit = self.receive_edit
         edit.moveCursor(QTextCursor.MoveOperation.End)
+        edit.insertPlainText("\n")
 
     def do_send(self):
         if self.ser is None:
             self.statusBar().showMessage("请先打开串口", 3000)
             return
-        text = self.send_edit.toPlainText()
-        if not text:
-            self.statusBar().showMessage("发送内容为空", 3000)
-            return
-        if self.hex_send_check.isChecked():
+        if self.file_check.isChecked():  # 文件数据源:直接发送文件内容
+            if not self._send_file_path:
+                self.on_send_file_toggled(True)
+                if not self._send_file_path:
+                    return
             try:
-                data = parse_hex_text(text)
-            except ValueError as e:
-                self.statusBar().showMessage(f"十六进制格式错误:{e}", 4000)
+                with open(self._send_file_path, "rb") as f:
+                    data = f.read()
+            except OSError as e:
+                self.statusBar().showMessage(f"读取文件失败:{e}", 4000)
                 return
+            if not data:
+                self.statusBar().showMessage("文件内容为空", 3000)
+                return
+            sent = to_hex_display(data)
         else:
-            data = text.encode("utf-8", errors="replace")
+            text = self.send_edit.toPlainText()
+            if not text:
+                self.statusBar().showMessage("发送内容为空", 3000)
+                return
+            if self.tx_hex_radio.isChecked():
+                try:
+                    data = parse_hex_text(text)
+                except ValueError as e:
+                    self.statusBar().showMessage(f"十六进制格式错误:{e}", 4000)
+                    return
+                sent = to_hex_display(data)
+            else:
+                if self.escape_check.isChecked():
+                    text = parse_escapes(text)  # 转义符解析成对应字符再编码
+                data = text.encode(self.tx_encoding, errors="replace")
+                sent = text
         if self.newline_check.isChecked():
             data += b"\r\n"
+        if self.checksum_check.isChecked():  # 自动校验:尾部追加校验字节
+            data = checksum_bytes(data, self.checksum_combo.currentText())
         n = self.worker.write(data)
         if n > 0:
             self.tx_count += n
             self._update_counters()
+            if self.timestamp_check.isChecked():  # 日志模式:发送也回显一行
+                line = self._log_prefix("TX", self.tx_encoding) + sent
+                self._append_receive(line)
+                self._write_log(sent, line)
+            else:
+                self._write_log(sent, sent)
+
+    def _loop_interval_ms(self) -> int:
+        try:
+            return max(10, min(int(self.interval_edit.text().strip()), 3_600_000))
+        except ValueError:
+            return 200  # 文本框内容非法时用默认值
+
+    def on_send_file_toggled(self, checked: bool):
+        if checked:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "选择数据源文件", "", "所有文件 (*);;二进制 (*.bin);;文本 (*.txt)")
+            if not path:
+                self.file_check.setChecked(False)  # 取消选文件则不勾选
+                return
+            self._send_file_path = path
+            self.statusBar().showMessage(f"文件数据源:{path}", 3000)
+        else:
+            self._send_file_path = None
 
     def on_autosend_toggled(self, on: bool):
         if on:
             if self.ser is None:
                 self.autosend_check.setChecked(False)
-                self.statusBar().showMessage("请先打开串口再启用自动发送", 4000)
+                self.statusBar().showMessage("请先打开串口再启用循环发送", 4000)
                 return
-            self.autosend_timer.start(self.interval_spin.value())
+            self.autosend_timer.start(self._loop_interval_ms())
         else:
             self.autosend_timer.stop()
-
-    def on_interval_changed(self, ms: int):
-        if self.autosend_check.isChecked():
-            self.autosend_timer.start(ms)
 
     # ---------- 接收区操作 ----------
 
@@ -590,13 +862,27 @@ class SerialAssistant(QMainWindow):
             QMessageBox.critical(self, "保存失败", str(e))
 
     def _update_counters(self):
-        self.rx_label.setText(f"RX: {self.rx_count} 字节")
-        self.tx_label.setText(f"TX: {self.tx_count} 字节")
+        self.rx_label.setText(f"RX: {self.rx_count}")
+        self.tx_label.setText(f"TX: {self.tx_count}")
 
     def reset_counters(self):
         self.rx_count = self.tx_count = 0
         self._update_counters()
 
+    def _restore_window_state(self):
+        """恢复上次记住的窗口大小与收发区分隔位置"""
+        size = self.settings.value("window/size", QSize(940, 660))
+        if isinstance(size, QSize):
+            self.resize(size)
+        sizes = self.settings.value("window/splitter")
+        if sizes:
+            self.splitter.setSizes([int(v) for v in sizes])
+
     def closeEvent(self, event: QCloseEvent):
         self.close_port()
+        if self._log_file is not None:  # 关窗时收尾记录文件
+            self._log_file.close()
+            self._log_file = None
+        self.settings.setValue("window/size", self.size())  # 记住窗口大小
+        self.settings.setValue("window/splitter", self.splitter.sizes())
         super().closeEvent(event)
