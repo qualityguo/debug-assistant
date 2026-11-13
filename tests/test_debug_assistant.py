@@ -16,7 +16,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PyQt6.QtWidgets import QApplication
 
 from debug_assistant.hex_utils import checksum_bytes, parse_escapes, parse_hex_text, to_hex_display
-from debug_assistant.main_window import DebugAssistant
+from debug_assistant.send_receive import SendReceivePage
 
 app = QApplication([])
 failures = []
@@ -58,7 +58,7 @@ os.set_blocking(master_fd, False)
 slave_path = os.ttyname(slave_fd)
 print("伪终端:", slave_path)
 
-win = DebugAssistant()
+win = SendReceivePage()
 idx = win.port_combo.count()
 win.port_combo.addItem(slave_path, slave_path)
 win.port_combo.setCurrentIndex(idx)
@@ -220,7 +220,82 @@ check("空发送不崩溃", True)
 
 win.close_port()
 check("关闭后 ser 为 None", win.ser is None)
-win.close()
+win.shutdown()
+
+# ---------- 3. 多实例标签壳 ----------
+from PyQt6.QtNetwork import QTcpServer
+from PyQt6.QtCore import QSettings
+from debug_assistant.main_window import MainWindow
+
+# 先清掉历史标签记忆再建壳,避免上次运行/真实使用留下的标签数污染本段断言
+for k in ("tabs/keys", "tabs/titles", "tabs/current"):
+    QSettings("debug-assistant", "debug-assistant").remove(k)
+
+shell = MainWindow()
+check("启动默认 1 个收发标签", shell.tabs.count() == 1 and shell.tabs.tabText(0) == "收发")
+p1 = shell.current_page()
+p2 = shell.add_page()
+check("加号新建第二个实例", shell.tabs.count() == 2 and shell.tabs.tabText(1) == "收发 2")
+check("实例互不共享控件", p1 is not p2 and p1.receive_edit is not p2.receive_edit)
+
+# 关闭未连接的标签:直接关
+shell.close_tab(1)
+check("未连接标签直接关闭", shell.tabs.count() == 1)
+
+# 关闭已连接的标签:弹确认,选"否"保留,选"是"关闭并断开
+from PyQt6.QtWidgets import QMessageBox
+
+p2 = shell.add_page()
+p2.conn_type_combo.setCurrentIndex(3)  # UDP
+p2.open_net()
+check("实例2 已打开 UDP", p2.is_connected)
+orig_question = QMessageBox.question
+QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.No)
+shell.close_tab(1)
+check("确认选否则标签保留", shell.tabs.count() == 2 and p2.is_connected)
+QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
+shell.close_tab(1)
+check("确认选是则关闭并断开", shell.tabs.count() == 1 and not p2.is_connected)
+QMessageBox.question = orig_question
+
+# 两个实例经 TCP 回环互发:实例1 作 Server,实例2 作 Client,验证实例完全独立
+probe = QTcpServer()
+probe.listen()  # 先探测一个空闲端口再让给业务
+port = probe.serverPort()
+probe.close()
+
+pa = shell.current_page()
+pa.conn_type_combo.setCurrentIndex(2)  # TCP Server
+pa.host_combo.setCurrentText("127.0.0.1")
+pa.port_edit.setText(str(port))
+pa.open_net()
+pb = shell.add_page()
+pb.conn_type_combo.setCurrentIndex(1)  # TCP Client
+pb.host_combo.setCurrentText("127.0.0.1")
+pb.port_edit.setText(str(port))
+pb.open_net()
+deadline = time.time() + 3
+while time.time() < deadline and not pb.send_btn.isEnabled():
+    app.processEvents(); time.sleep(0.02)
+check("实例2 连上实例1 的服务端", pb.is_connected and pb.send_btn.isEnabled())
+pb.send_edit.setPlainText("PING")
+pb.do_send()
+deadline = time.time() + 3
+while time.time() < deadline and "PING" not in pa.receive_edit.toPlainText():
+    app.processEvents(); time.sleep(0.02)
+check("跨实例收到数据", "PING" in pa.receive_edit.toPlainText())
+check("实例1 收计数独增", pa.rx_count == 4 and pa.tx_count == 0)
+check("实例2 发计数独增", pb.tx_count == 4 and pb.rx_count == 0)
+check("实例2 自身未收到回显", pb.receive_edit.toPlainText() == "")
+
+# 关窗记忆:保存标签列表,新壳恢复;随后清掉测试写入的记忆,不污染真实配置
+shell.close()
+check("关窗后逐页断开", not pa.is_connected and not pb.is_connected)
+shell2 = MainWindow()
+check("重启恢复上次标签", shell2.tabs.count() == 2 and shell2.tabs.tabText(0) == "收发")
+shell2.close()
+for k in ("tabs/keys", "tabs/titles", "tabs/current"):
+    shell2.settings.remove(k)
 
 print()
 if failures:

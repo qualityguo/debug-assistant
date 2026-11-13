@@ -4,10 +4,12 @@
 
 ## 功能
 
+- **多实例标签壳**:整个收发页面是一个可装载插件「收发」,点右上角蓝色加号即可创建任意多个独立实例(每个标签一套独立的连接/收发区/计数),标签可关闭、可拖动排序;关闭已连接的标签会先弹确认;重启自动恢复上次的标签
 - **串口配置**:端口自动扫描(启动时与点开下拉框时)、波特率、数据位、停止位、校验位、流控
 - **接收**:十六进制显示、时间戳(默认关)、自动换行分帧、记录到文件、暂停显示、清空、保存、RX 计数
 - **发送**:十六进制发送(容错 `AA BB` / `0xAA` / 单字符)、追加 `\r\n`、Ctrl+Enter 发送、自动发送、TX 计数
 - **字符集**:接收框/发送框右键独立选择 ANSIC(GBK,默认) / UTF8,增量解码不怕分帧截断
+- **网络调试**:TCP Client / TCP Server / UDP 三种模式收发(见功能设计文档)
 - **稳定性**:后台线程收发不卡界面、串口拔出自动检测、关窗自动释放串口
 
 ## 目录结构
@@ -21,11 +23,14 @@ debug-assistant/
 │   ├── __init__.py
 │   ├── __main__.py            # 支持 python -m debug_assistant
 │   ├── app.py                 # 应用入口 main()
-│   ├── main_window.py         # 主窗口 UI
+│   ├── main_window.py         # 标签壳:可关闭标签 + 加号新建,管理插件实例
+│   ├── plugins.py             # 页面插件注册表(收发插件在此注册)
+│   ├── send_receive.py        # 收发页面插件(QWidget,可多实例)
+│   ├── net.py                 # TCP/UDP 网络连接管理
 │   ├── worker.py              # 串口后台读线程
 │   └── hex_utils.py           # 十六进制解析/显示工具
 └── tests/
-    └── test_debug_assistant.py   # 单元测试 + 伪终端回环测试
+    └── test_debug_assistant.py   # 单元测试 + 伪终端回环 + 多实例标签壳测试
 ```
 
 ## 运行
@@ -49,7 +54,7 @@ cd ~/qt/debug-assistant && ../.venv/bin/python -m debug_assistant
 ~/qt/.venv/bin/python tests/test_debug_assistant.py
 ```
 
-包含 15 项测试:hex 解析/显示单元测试 + 伪终端(pty)真实的打开→接收→HEX 显示→发送→回读链路测试。
+包含 46 项测试:hex 解析/显示单元测试 + 伪终端(pty)真实的打开→接收→HEX 显示→发送→回读链路测试 + 多实例标签壳测试(新建/关闭确认/TCP 跨实例互发/重启恢复)。
 
 ## 依赖
 
