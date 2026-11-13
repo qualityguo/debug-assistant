@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
 """主窗口:标签壳,装载页面插件实例(每个标签页一个独立实例,加号新建)"""
 
-from PyQt6.QtCore import QSettings, QSize, Qt
+from PyQt6.QtCore import QPoint, QSettings, QSize, Qt
 from PyQt6.QtGui import QCloseEvent, QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QHBoxLayout,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QStackedWidget,
@@ -70,6 +71,23 @@ QPushButton#plus_btn {
 }
 QPushButton#plus_btn:hover { background: #1a6ae0; }
 QPushButton#plus_btn:pressed { background: #1557b0; }
+
+/* ---------- 加号插件选择菜单 ---------- */
+QMenu {
+    background: #ffffff;
+    color: #333333;
+    border: 1px solid #d5dae2;
+    border-radius: 8px;
+    padding: 4px;
+}
+QMenu::item {
+    padding: 6px 24px 6px 12px;
+    border-radius: 5px;
+}
+QMenu::item:selected {
+    background: #f5f9ff;
+    color: #1a73e8;
+}
 """
 
 
@@ -133,8 +151,8 @@ class MainWindow(QMainWindow):
         self.plus_btn.setObjectName("plus_btn")
         self.plus_btn.setFixedSize(26, 26)
         self.plus_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.plus_btn.setToolTip("新建收发页")
-        self.plus_btn.clicked.connect(self.add_page)
+        self.plus_btn.setToolTip("新建页面(选择插件)")
+        self.plus_btn.clicked.connect(self.on_plus_clicked)
         strip_lay.addWidget(self.plus_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         strip_lay.addStretch()
         root.addWidget(strip)
@@ -145,6 +163,23 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
     # ---------- 页面实例管理 ----------
+
+    def on_plus_clicked(self):
+        """加号:弹出插件选择菜单,点选新建对应实例;仅注册一个插件时直接新建"""
+        all_plugins = plugins.all_plugins()
+        if len(all_plugins) == 1:
+            self.add_page(all_plugins[0])
+            return
+        menu = self._plus_menu()
+        menu.exec(self.plus_btn.mapToGlobal(QPoint(0, self.plus_btn.height())))
+
+    def _plus_menu(self):
+        """加号菜单:按注册顺序列出全部页面插件"""
+        menu = QMenu(self)
+        for p in plugins.all_plugins():
+            act = menu.addAction(p.title)
+            act.triggered.connect(lambda _, plug=p: self.add_page(plug))
+        return menu
 
     def add_page(self, plugin=None, title=None):
         """创建插件新实例并新增标签;返回页面实例"""
@@ -222,14 +257,18 @@ class MainWindow(QMainWindow):
     # ---------- 记忆恢复 ----------
 
     def _restore_tabs(self):
-        """恢复上次打开的标签;无记忆时建一个收发实例"""
+        """恢复上次打开的标签;无记忆时默认开「收发 + 终端」两个标签"""
         size = self.settings.value("window/size", QSize(940, 660))
         if isinstance(size, QSize):
             self.resize(size)
         keys = self.settings.value("tabs/keys", [], type=list) or []
         titles = self.settings.value("tabs/titles", [], type=list) or []
         if not keys:
-            self.add_page()
+            for key in ("send_receive", "terminal"):
+                try:
+                    self.add_page(plugins.get(key))
+                except KeyError:
+                    continue  # 插件缺失时跳过,至少保证已有插件可用
             return
         for i, key in enumerate(keys):
             try:

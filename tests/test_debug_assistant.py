@@ -232,15 +232,17 @@ for k in ("tabs/keys", "tabs/titles", "tabs/current"):
     QSettings("debug-assistant", "debug-assistant").remove(k)
 
 shell = MainWindow()
-check("启动默认 1 个收发标签", shell.tabs.count() == 1 and shell.tabs.tabText(0) == "收发")
+check("首启默认双标签(收发+终端)", shell.tabs.count() == 2
+      and shell.tabs.tabText(0) == "收发" and shell.tabs.tabText(1) == "终端")
+shell.tabs.setCurrentIndex(0)  # 恢复后当前标签在最后,先回到首个收发实例
 p1 = shell.current_page()
 p2 = shell.add_page()
-check("加号新建第二个实例", shell.tabs.count() == 2 and shell.tabs.tabText(1) == "收发 2")
+check("加号新建收发实例", shell.tabs.count() == 3 and shell.tabs.tabText(2) == "收发 2")
 check("实例互不共享控件", p1 is not p2 and p1.receive_edit is not p2.receive_edit)
 
 # 关闭未连接的标签:直接关
-shell.close_tab(1)
-check("未连接标签直接关闭", shell.tabs.count() == 1)
+shell.close_tab(2)
+check("未连接标签直接关闭", shell.tabs.count() == 2)
 
 # 关闭已连接的标签:弹确认,选"否"保留,选"是"关闭并断开
 from PyQt6.QtWidgets import QMessageBox
@@ -251,11 +253,11 @@ p2.open_net()
 check("实例2 已打开 UDP", p2.is_connected)
 orig_question = QMessageBox.question
 QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.No)
-shell.close_tab(1)
-check("确认选否则标签保留", shell.tabs.count() == 2 and p2.is_connected)
+shell.close_tab(2)
+check("确认选否则标签保留", shell.tabs.count() == 3 and p2.is_connected)
 QMessageBox.question = staticmethod(lambda *a, **k: QMessageBox.StandardButton.Yes)
-shell.close_tab(1)
-check("确认选是则关闭并断开", shell.tabs.count() == 1 and not p2.is_connected)
+shell.close_tab(2)
+check("确认选是则关闭并断开", shell.tabs.count() == 2 and not p2.is_connected)
 QMessageBox.question = orig_question
 
 # 两个实例经 TCP 回环互发:实例1 作 Server,实例2 作 Client,验证实例完全独立
@@ -264,6 +266,7 @@ probe.listen()  # 先探测一个空闲端口再让给业务
 port = probe.serverPort()
 probe.close()
 
+shell.tabs.setCurrentIndex(0)  # 回到首个收发实例做 TCP 服务端
 pa = shell.current_page()
 pa.conn_type_combo.setCurrentIndex(2)  # TCP Server
 pa.host_combo.setCurrentText("127.0.0.1")
@@ -292,10 +295,152 @@ check("实例2 自身未收到回显", pb.receive_edit.toPlainText() == "")
 shell.close()
 check("关窗后逐页断开", not pa.is_connected and not pb.is_connected)
 shell2 = MainWindow()
-check("重启恢复上次标签", shell2.tabs.count() == 2 and shell2.tabs.tabText(0) == "收发")
+check("重启恢复上次标签", shell2.tabs.count() == 3
+      and shell2.tabs.tabText(0) == "收发" and shell2.tabs.tabText(1) == "终端")
+
+# 加号菜单:列出全部插件,点选新建对应实例
+menu = shell2._plus_menu()
+check("加号菜单列出 收发/终端", [a.text() for a in menu.actions()] == ["收发", "终端"])
+n = shell2.tabs.count()
+menu.actions()[0].trigger()
+check("加号选收发新建", shell2.tabs.count() == n + 1
+      and shell2.tabs.tabText(n).startswith("收发"))
+menu.actions()[1].trigger()
+check("加号选终端新建", shell2.tabs.count() == n + 2
+      and shell2.tabs.tabText(n + 1).startswith("终端"))
 shell2.close()
 for k in ("tabs/keys", "tabs/titles", "tabs/current"):
     shell2.settings.remove(k)
+
+# ---------- 4. 终端页面(串口 pty 回环 + ANSI 渲染 + 记录 + SSH 参数) ----------
+from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtWidgets import QFileDialog, QLineEdit
+from debug_assistant.terminal import TerminalPage
+
+# 清掉历史 SSH 连接记忆,避免真实使用留下的主机/端口污染默认值断言
+for k in ("terminal/ssh_host", "terminal/ssh_port", "terminal/ssh_user"):
+    QSettings("debug-assistant", "debug-assistant").remove(k)
+
+tp = TerminalPage()
+check("终端默认串口模式", tp.conn_type_combo.currentIndex() == 0
+      and not tp.serial_widget.isHidden() and tp.ssh_widget.isHidden())
+
+# SSH 面板:默认参数 + 密码密文
+tp.conn_type_combo.setCurrentIndex(1)
+check("SSH 默认参数 127.0.0.1/22/root/空", tp.ssh_host_edit.text() == "127.0.0.1"
+      and tp.ssh_port_edit.text() == "22" and tp.ssh_user_edit.text() == "root"
+      and tp.ssh_pass_edit.text() == "")
+check("密码密文回显", tp.ssh_pass_edit.echoMode() == QLineEdit.EchoMode.Password)
+check("切到 SSH 面板", not tp.ssh_widget.isHidden() and tp.serial_widget.isHidden()
+      and tp.port_combo.isHidden())
+
+# 串口 pty 回环:打开 -> 逐键发送 -> 回读
+master2_fd, slave2_fd = pty.openpty()
+os.set_blocking(master2_fd, False)
+slave2_path = os.ttyname(slave2_fd)
+tp.conn_type_combo.setCurrentIndex(0)
+tp.port_combo.addItem(slave2_path, slave2_path)
+tp.port_combo.setCurrentIndex(tp.port_combo.count() - 1)
+tp.open_port()
+check("终端页打开串口", tp.ser is not None and tp.is_connected)
+app.processEvents()
+
+
+def term_press(key, text="", mods=Qt.KeyboardModifier.NoModifier):
+    app.sendEvent(tp.terminal, QKeyEvent(QEvent.Type.KeyPress, key, mods, text))
+
+
+term_press(Qt.Key.Key_C, "", Qt.KeyboardModifier.ControlModifier)  # Ctrl+C -> 0x03
+term_press(Qt.Key.Key_A, "a")
+term_press(Qt.Key.Key_Return)  # 回车 -> \r
+keys_back = b""
+deadline = time.time() + 2
+while time.time() < deadline and b"\x03a\r" not in keys_back:
+    app.processEvents()
+    try:
+        keys_back += os.read(master2_fd, 4096)
+    except BlockingIOError:
+        pass
+    time.sleep(0.01)
+check(f"逐键即时发送 Ctrl+C/a/回车 (得到 {keys_back!r})", b"\x03a\r" in keys_back)
+
+# Tab 补全按键:黑框外有其他可聚焦控件,QWidget::event 会把 Tab 转成焦点跳转,
+# 必须在 event() 层拦截让 Tab 永远作为终端输入(焦点在别处按也一样)
+tab_got = []
+tp.terminal.key_input.connect(tab_got.append)
+tp.record_check.setFocus(); app.processEvents()
+term_press(Qt.Key.Key_Tab, "\t")
+term_press(Qt.Key.Key_Backtab, "\t", Qt.KeyboardModifier.ShiftModifier)
+app.processEvents()
+check("Tab/Shift+Tab 补全按键不被焦点导航吞掉", tab_got[:2] == [b"\t", b"\x1b[Z"])
+tp.terminal.key_input.disconnect(tab_got.append)
+
+# 设备输出 -> ANSI 终端渲染(颜色/中文/无残留转义符)
+os.write(master2_fd, "\x1b[32mOK-TERM\x1b[0m 中文".encode())
+deadline = time.time() + 2
+while time.time() < deadline and "OK-TERM" not in tp.terminal.toPlainText():
+    app.processEvents(); time.sleep(0.02)
+plain = tp.terminal.toPlainText()
+check("终端渲染文本(含中文)", "OK-TERM" in plain and "中文" in plain and "\x1b" not in plain)
+check("ANSI 颜色进入 HTML", "#00cd00" in tp.terminal.toHtml()
+      or "#00ff00" in tp.terminal.toHtml())
+
+# 闪烁光标:打开后定时器运行,明/暗切换(块颜色出现/消失)
+check("打开后光标闪烁定时器启动", tp._cursor_timer.isActive())
+tp._cursor_visible = False  # 闪烁定时器可能在等待循环中翻过相位,先归到暗相再验证
+tp.render_screen()
+check("光标暗相不画块", "#d8dee9" not in tp.terminal.toHtml())
+tp._blink_cursor()  # offscreen 页面不可见不自动重绘,手动渲染一次
+tp.render_screen()
+check("光标亮相画块", "#d8dee9" in tp.terminal.toHtml())
+tp._cursor_visible = True
+tp.render_screen()  # 归位到可见相位,不影响后续检查
+
+# 记录:勾选后保存可读文本(ANSI/OSC 控制序列已去除,含跨包分片与 CRLF)
+rec2_path = os.path.join(tempfile.gettempdir(), "term_test_record.log")
+if os.path.exists(rec2_path):  # 追加模式,先清掉上次运行留下的旧内容
+    os.remove(rec2_path)
+orig_save = QFileDialog.getSaveFileName
+QFileDialog.getSaveFileName = staticmethod(lambda *a, **k: (rec2_path, ""))
+tp.record_check.setChecked(True)
+check("记录勾选并打开文件", tp.record_check.isChecked() and tp._log_file is not None)
+os.write(master2_fd, b"\x1b[7mRAW<LOG>\x1b[0m\r\n")  # 颜色码 + CRLF
+os.write(master2_fd, b"\x1b]3008;start=abc")         # OSC shell 集成长串切成两包
+os.write(master2_fd, b";cwd=/home\x1b\\CLEAN\n")
+deadline = time.time() + 2
+while time.time() < deadline and "CLEAN" not in open(rec2_path, encoding="utf-8").read():
+    app.processEvents(); time.sleep(0.02)
+log_text = open(rec2_path, encoding="utf-8").read()
+check("记录为可读文本(控制序列已去除)", "RAW<LOG>" in log_text and "CLEAN" in log_text
+      and "\x1b" not in log_text and "\r" not in log_text)
+check("记录:OSC 跨包长串不落盘", "3008" not in log_text and "cwd=" not in log_text)
+tp.record_check.setChecked(False)
+check("取消记录关闭文件", tp._log_file is None)
+QFileDialog.getSaveFileName = orig_save
+
+tp.close_conn()
+check("终端页关闭连接", tp.ser is None and not tp.is_connected)
+tp.shutdown()
+
+# SSH 连接被拒 -> 弹错并自动关闭(模拟端点上无服务)
+orig_critical = QMessageBox.critical
+ssh_errors = []
+QMessageBox.critical = staticmethod(lambda *a, **k: ssh_errors.append(a) or QMessageBox.StandardButton.Ok)
+tp2 = TerminalPage()
+tp2.conn_type_combo.setCurrentIndex(1)
+tp2.ssh_port_edit.setText("1")  # 127.0.0.1:1 快速拒绝
+tp2.open_ssh()
+deadline = time.time() + 12
+while time.time() < deadline and tp2.ssh is not None:
+    app.processEvents(); time.sleep(0.05)
+check("SSH 连接失败自动关闭", tp2.ssh is None and not tp2.is_connected)
+check("SSH 失败弹窗提示", len(ssh_errors) >= 1)
+QMessageBox.critical = orig_critical
+tp2.shutdown()
+# 清掉测试写入的 SSH 记忆,不污染真实配置
+for k in ("terminal/ssh_host", "terminal/ssh_port", "terminal/ssh_user"):
+    QSettings("debug-assistant", "debug-assistant").remove(k)
 
 print()
 if failures:
