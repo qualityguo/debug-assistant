@@ -67,3 +67,23 @@ Linux 下若打开 `/dev/ttyUSB0` 报 Permission denied,把用户加入 dialout 
 ```bash
 sudo usermod -aG dialout $USER
 ```
+
+## 布局透视镜(开发工具)
+
+`tools/` 下提供 Qt 布局透视镜,用于准确查看每个控件渲染后的几何与布局参数:
+
+```bash
+# 导出当前界面(串口模式)
+../.venv/bin/python tools/layout_dump.py -o layout_serial
+
+# offscreen 导出 + 切换到 TCP Server 模式后取样(--exec 支持任意 win 上的操作)
+../.venv/bin/python tools/layout_dump.py -o layout_server --offscreen \
+    --exec "win.conn_type_combo.setCurrentIndex(2)"
+
+# 对任意 Qt 程序
+../.venv/bin/python tools/layout_dump.py --target 模块.名:窗口类 -o dump
+```
+
+然后用浏览器打开 `tools/layout_view.html`,载入导出的 `.json`(可同时载入 `.png`
+截图叠加对比):1:1 还原每个控件的位置与大小,悬停/点击查看几何、sizeHint、
+min/max、sizePolicy、字体、网格行列、布局 spacing/margins/stretch 等全部参数。

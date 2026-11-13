@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>Qt 布局透视镜</title>
+<style>
+  body { margin:0; font:13px/1.5 "DejaVu Sans Mono",monospace; background:#1e222a; color:#d7dce4; }
+  #topbar { position:fixed; inset:0 0 auto 0; min-height:44px; display:flex; flex-wrap:wrap;
+            align-items:center; gap:12px; padding:4px 14px; background:#12151b;
+            border-bottom:1px solid #2a3040; z-index:10; }
+  #topbar b { color:#7fb3ff; }
+  #stage { position:absolute; top:64px; left:0; right:340px; bottom:0; overflow:auto; padding:20px; }
+  #canvas { position:relative; margin:0 auto; transform-origin:0 0;
+            background:#fff; box-shadow:0 0 24px rgba(0,0,0,.5); }
+  .wgt { position:absolute; box-sizing:border-box; overflow:hidden; white-space:nowrap; }
+  .wgt:hover { filter:brightness(1.25); z-index:5; }
+  .wgt.sel { outline:2px solid #ffab00; z-index:6; }
+  .wgt span { position:absolute; left:2px; top:0; font-size:10px; pointer-events:none; }
+  .wgt.hidden-w { opacity:.45; border-style:dashed; }
+  #shot { position:absolute; inset:0; pointer-events:none; }
+  #panel { position:fixed; top:64px; right:0; bottom:0; width:340px; background:#12151b;
+           border-left:1px solid #2a3040; padding:12px; overflow:auto; }
+  #panel h3 { margin:2px 0 8px; color:#7fb3ff; }
+  #panel table { border-collapse:collapse; width:100%; }
+  #panel td { border-bottom:1px solid #222836; padding:3px 4px; vertical-align:top; }
+  #panel td.k { color:#8a93a3; width:86px; }
+  #list { margin-top:12px; }
+  #list div { padding:2px 4px; cursor:pointer; border-radius:3px; }
+  #list div:hover, #list div.sel { background:#24406b; }
+  #tabs { display:flex; gap:4px; flex-wrap:wrap; }
+  #tabs div { padding:3px 12px; border-radius:4px; cursor:pointer; background:#242a36; }
+  #tabs div.sel { background:#1a73e8; color:#fff; }
+  #filters { display:flex; gap:8px; flex-wrap:wrap; }
+  #filters label { display:flex; align-items:center; gap:3px; cursor:pointer;
+                   padding:1px 6px; border-radius:3px; background:#242a36; }
+  .dot { width:9px; height:9px; border-radius:2px; display:inline-block; }
+  input[type=range] { width:110px; }
+</style>
+</head>
+<body>
+<div id="topbar">
+  <b>Qt 布局透视镜</b>
+  <input type="file" id="file" accept=".json">
+  <div id="tabs"></div>
+  <label>缩放 <input type="range" id="zoom" min="20" max="300" value="100">
+    <span id="zoomv">100%</span></label>
+  <label><input type="checkbox" id="shotToggle"> 叠加截图</label>
+  <label><input type="checkbox" id="showHidden"> 显示隐藏控件</label>
+  <label><input type="checkbox" id="showLabels"> 显示文字</label>
+</div>
+<div id="filterbar" style="position:fixed;top:44px;left:0;right:340px;height:20px;
+     display:none;align-items:center;padding:0 14px;background:#181c24;
+     border-bottom:1px solid #2a3040;z-index:9"><div id="filters"></div></div>
+<div id="stage"><div id="canvas"></div></div>
+<div id="panel"><h3>控件属性</h3><div id="detail">加载 JSON 后点击控件查看</div>
+  <div id="list"></div></div>
+
+<script>
+let DATA = null, selKey = -1, pageIdx = 0;
+const enabled = {};      // 类名 -> 是否显示
+const clsColors = {};    // 类名 -> 颜色
+
+// 常见控件类别配色;未知类按类名哈希取色
+const PALETTE = {
+  QLabel:        '#e8a33d', QComboBox:'#3d9be8', QLineEdit:'#43b581',
+  QPushButton:   '#e85d75', QCheckBox:'#b06fd8',  QRadioButton:'#d8679e',
+  QPlainTextEdit:'#4db6ac', QGroupBox:'#7f8fa3',  QFrame:'#95a5b5',
+  QScrollArea:   '#a3895d', QSplitter:'#5d8aa3',  QSpinBox:'#5dc0d8',
+  QWidget:       '#6b7885',
+};
+function clsColor(cls){
+  if (PALETTE[cls]) return PALETTE[cls];
+  if (!(cls in clsColors)){
+    let h = 0; for (const c of cls) h = (h*31 + c.charCodeAt(0)) % 360;
+    clsColors[cls] = `hsl(${h},55%,55%)`;
+  }
+  return clsColors[cls];
+}
+
+function pagesOf(d){ return d.pages || [{name:'默认', widgets:d.widgets, shot:null}]; }
+function curPage(){ return pagesOf(DATA)[pageIdx]; }
+function curWidgets(){ return curPage().widgets; }
+
+document.getElementById('file').onchange = e => {
+  const r = new FileReader();
+  r.onload = () => {
+    DATA = JSON.parse(r.result); pageIdx = 0; selKey = -1;
+    buildFilters(); buildTabs(); render();
+  };
+  r.readAsText(e.target.files[0]);
+};
+document.getElementById('zoom').oninput = e => {
+  const z = +e.target.value;
+  document.getElementById('zoomv').textContent = z + '%';
+  document.getElementById('canvas').style.transform = `scale(${z/100})`;
+};
+for (const id of ['shotToggle','showHidden','showLabels'])
+  document.getElementById(id).onchange = render;
+
+function buildTabs(){
+  const tabs = document.getElementById('tabs');
+  tabs.innerHTML = '';
+  if (!DATA || pagesOf(DATA).length < 2) return;
+  pagesOf(DATA).forEach((p, i) => {
+    const t = document.createElement('div');
+    t.textContent = p.name;
+    if (i === pageIdx) t.className = 'sel';
+    t.onclick = () => { pageIdx = i; selKey = -1; buildTabs(); render();
+      document.getElementById('detail').textContent = '点击控件查看'; };
+    tabs.appendChild(t);
+  });
+}
+
+function buildFilters(){
+  // 收集当前数据中出现过的类名,生成按类着色的过滤条
+  const counts = {};
+  pagesOf(DATA).forEach(p => p.widgets.forEach(w =>
+    counts[w.cls] = (counts[w.cls]||0) + 1));
+  const box = document.getElementById('filters');
+  box.innerHTML = '';
+  Object.keys(counts).sort((a,b)=>counts[b]-counts[a]).forEach(cls => {
+    enabled[cls] = true;
+    const lb = document.createElement('label');
+    const c = clsColor(cls);
+    lb.innerHTML = `<input type="checkbox" checked><i class="dot" style="background:${c}"></i>${cls}(${counts[cls]})`;
+    lb.querySelector('input').onchange = ev => { enabled[cls] = ev.target.checked; render(); };
+    box.appendChild(lb);
+  });
+  document.getElementById('filterbar').style.display = 'flex';
+}
+
+function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+function render(){
+  const cv = document.getElementById('canvas');
+  cv.innerHTML = '';
+  if (!DATA) return;
+  const {w, h, title} = DATA.window;
+  cv.style.width = w+'px'; cv.style.height = h+'px';
+  document.getElementById('meta') && (document.getElementById('meta').textContent='');
+  const p = curPage();
+
+  // 截图垫底
+  if (p.shot && document.getElementById('shotToggle').checked){
+    const img = new Image();
+    img.src = p.shot; img.id = 'shot';
+    img.style.width = w+'px'; img.style.height = h+'px';
+    cv.appendChild(img);
+  }
+
+  const showHidden = document.getElementById('showHidden').checked;
+  const showLabels = document.getElementById('showLabels').checked;
+  const list = document.getElementById('list');
+  list.innerHTML = '';
+
+  // 容器(带 layout 的)先画在底层,只描边不填充,避免叠加糊成一片
+  const ordered = [...curWidgets()].map((wd,i)=>({wd,i}))
+    .sort((a,b) => (b.wd.layout?1:0)-(a.wd.layout?1:0));
+  ordered.forEach(({wd, i}) => {
+    if (!wd.visible && !showHidden) return;
+    if (!enabled[wd.cls]) return;
+    const c = clsColor(wd.cls);
+    const isBox = !!wd.layout;  // 容器
+    const d = document.createElement('div');
+    d.className = 'wgt' + (wd.visible?'':' hidden-w') + (i===selKey?' sel':'');
+    d.style.left = wd.x+'px'; d.style.top = wd.y+'px';
+    d.style.width = wd.w+'px'; d.style.height = wd.h+'px';
+    if (isBox){
+      d.style.border = `1px dashed ${c}`;
+      d.style.background = 'transparent';
+    } else {
+      d.style.border = `1px solid ${c}`;
+      d.style.background = c + '2e';
+    }
+    if (showLabels && !isBox && wd.h >= 14 && wd.w >= 34){
+      const s = document.createElement('span');
+      s.textContent = (wd.name || wd.text || wd.cls).slice(0,44);
+      s.style.color = '#25313f';
+      d.appendChild(s);
+    }
+    d.onclick = ev => { ev.stopPropagation(); select(i); };
+    cv.appendChild(d);
+
+    const li = document.createElement('div');
+    li.textContent = `${wd.cls}${wd.name?'#'+wd.name:''} ${wd.text?'"'+wd.text.slice(0,14)+'"':''}`;
+    li.onclick = () => select(i);
+    if (i===selKey) li.className = 'sel';
+    list.appendChild(li);
+  });
+}
+
+function select(i){
+  selKey = i;
+  const wd = curWidgets()[i];
+  const rows = [
+    ['类名', wd.cls],
+    ['objectName', wd.name || '—'],
+    ['文本', wd.text || '—'],
+    ['可见', wd.visible ? '是' : '否'],
+    ['几何 x,y,w,h', `${wd.x}, ${wd.y}, ${wd.w}, ${wd.h}`],
+    ['sizeHint', `${wd.hint[0]} × ${wd.hint[1]}`],
+    ['最小', `${wd.min[0]} × ${wd.min[1]}`],
+    ['最大', wd.max[1] >= 16777215 ? `${wd.max[0]} × ∞` : `${wd.max[0]} × ${wd.max[1]}`],
+    ['固定尺寸', wd.fixed ? '是' : '否'],
+    ['sizePolicy', wd.sizePolicy],
+    ['字体', `${wd.font.family} ${wd.font.px}px w${wd.font.weight}${wd.font.bold?' bold':''}`],
+    ['网格位置', wd.grid ? `r${wd.grid[0]},c${wd.grid[1]} span ${wd.grid[2]}×${wd.grid[3]}` : '—'],
+    ['所在布局', wd.layout ? `${wd.layout.type} spacing=${wd.layout.spacing} margins=[${wd.layout.margins}]` +
+        (wd.layout.rowStretch ? `<br>rowStretch=${wd.layout.rowStretch} colStretch=${wd.layout.colStretch}` : '')
+        : '—'],
+  ];
+  document.getElementById('detail').innerHTML =
+    `<table>${rows.map(r=>`<tr><td class="k">${r[0]}</td><td>${esc(r[1])}</td></tr>`).join('')}</table>`;
+  render();
+}
+</script>
+</body>
+</html>
