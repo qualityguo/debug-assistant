@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""串口助手自动化测试:
+"""调试助手自动化测试:
 1. hex 解析/显示单元测试
 2. 用伪终端(pty)做真实打开-收-发回环测试(offscreen 模式)
 
-运行: ~/qt/.venv/bin/python tests/test_serial_assistant.py
+运行: ~/qt/.venv/bin/python tests/test_debug_assistant.py
 """
 import os
 import sys
@@ -15,8 +15,8 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PyQt6.QtWidgets import QApplication
 
-from serial_assistant.hex_utils import checksum_bytes, parse_escapes, parse_hex_text, to_hex_display
-from serial_assistant.main_window import SerialAssistant
+from debug_assistant.hex_utils import checksum_bytes, parse_escapes, parse_hex_text, to_hex_display
+from debug_assistant.main_window import DebugAssistant
 
 app = QApplication([])
 failures = []
@@ -58,7 +58,7 @@ os.set_blocking(master_fd, False)
 slave_path = os.ttyname(slave_fd)
 print("伪终端:", slave_path)
 
-win = SerialAssistant()
+win = DebugAssistant()
 idx = win.port_combo.count()
 win.port_combo.addItem(slave_path, slave_path)
 win.port_combo.setCurrentIndex(idx)

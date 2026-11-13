@@ -1,4 +1,4 @@
-# 串口助手 (serial-assistant)
+# 调试助手 (debug-assistant)
 
 基于 **PyQt6 + pyserial** 的跨平台串口调试工具。
 
@@ -13,19 +13,19 @@
 ## 目录结构
 
 ```
-serial-assistant/
+debug-assistant/
 ├── main.py                    # 启动入口
 ├── run.sh                     # 一键启动脚本
 ├── requirements.txt
-├── serial_assistant/          # 主包
+├── debug_assistant/          # 主包
 │   ├── __init__.py
-│   ├── __main__.py            # 支持 python -m serial_assistant
+│   ├── __main__.py            # 支持 python -m debug_assistant
 │   ├── app.py                 # 应用入口 main()
 │   ├── main_window.py         # 主窗口 UI
 │   ├── worker.py              # 串口后台读线程
 │   └── hex_utils.py           # 十六进制解析/显示工具
 └── tests/
-    └── test_serial_assistant.py   # 单元测试 + 伪终端回环测试
+    └── test_debug_assistant.py   # 单元测试 + 伪终端回环测试
 ```
 
 ## 运行
@@ -34,19 +34,19 @@ serial-assistant/
 
 ```bash
 # 方式一:一键脚本
-~/qt/serial-assistant/run.sh
+~/qt/debug-assistant/run.sh
 
 # 方式二:模块方式
-cd ~/qt/serial-assistant && ../.venv/bin/python -m serial_assistant
+cd ~/qt/debug-assistant && ../.venv/bin/python -m debug_assistant
 
 # 方式三:入口文件
-~/qt/.venv/bin/python ~/qt/serial-assistant/main.py
+~/qt/.venv/bin/python ~/qt/debug-assistant/main.py
 ```
 
 ## 测试
 
 ```bash
-~/qt/.venv/bin/python tests/test_serial_assistant.py
+~/qt/.venv/bin/python tests/test_debug_assistant.py
 ```
 
 包含 15 项测试:hex 解析/显示单元测试 + 伪终端(pty)真实的打开→接收→HEX 显示→发送→回读链路测试。

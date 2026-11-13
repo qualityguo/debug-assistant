@@ -5,11 +5,11 @@ import sys
 
 from PyQt6.QtWidgets import QApplication
 
-from .main_window import SerialAssistant
+from .main_window import DebugAssistant
 
 
 def main():
     app = QApplication(sys.argv)
-    win = SerialAssistant()
+    win = DebugAssistant()
     win.show()
     sys.exit(app.exec())

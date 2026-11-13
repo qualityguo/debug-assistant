@@ -9,7 +9,7 @@ import serial
 import serial.tools.list_ports
 
 from PyQt6.QtCore import QPoint, QSettings, QSize, Qt, QTimer
-from PyQt6.QtGui import QCloseEvent, QFontDatabase, QKeySequence, QPainter, QPixmap, QShortcut, QTextCursor
+from PyQt6.QtGui import QCloseEvent, QFontDatabase, QIntValidator, QKeySequence, QPainter, QPixmap, QShortcut, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -31,11 +31,13 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSpinBox,
     QSplitter,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
 from .hex_utils import checksum_bytes, parse_escapes, parse_hex_text, to_hex_display
+from .net import NetManager, local_addresses
 from .worker import SerialWorker
 
 BAUD_RATES = ["1200", "2400", "4800", "9600", "19200", "38400", "57600",
@@ -243,7 +245,7 @@ def _make_check_png() -> str:
     p.setPen(pen)
     p.drawPolyline(*[QPoint(x, y) for x, y in ((4, 9), (7, 12), (13, 5))])
     p.end()
-    path = os.path.join(tempfile.gettempdir(), "serial_assistant_check.png")
+    path = os.path.join(tempfile.gettempdir(), "debug_assistant_check.png")
     pm.save(path, "PNG")
     return path
 
@@ -264,7 +266,7 @@ class PortCombo(QComboBox):
         super().showPopup()
 
 
-class SerialAssistant(QMainWindow):
+class DebugAssistant(QMainWindow):
     def __init__(self):
         super().__init__()
         self.ser = None
@@ -278,15 +280,18 @@ class SerialAssistant(QMainWindow):
         self.rx_encoding = "gbk"   # 接收框右键可切的字符集,默认 ASCII(GBK)
         self.tx_encoding = "gbk"   # 发送框独立设置,默认 ASCII(GBK)
         self._rx_decoder = codecs.getincrementaldecoder("gbk")(errors="replace")  # 跨包解码
+        self.net = None  # 网络模式下的 NetManager,None 表示未连接
+        self._net_peer_rx = ""  # 当前帧来源对端(TCP Server / UDP),供日志模式使用
 
-        self.setWindowTitle("串口助手")
+        self.setWindowTitle("调试助手")
         self.resize(940, 660)
         self.setMinimumSize(660, 440)  # 低于此尺寸时侧栏滚动、收发区收缩,控件不变形
-        self.settings = QSettings("serial-assistant", "serial-assistant")  # 记忆窗口大小
+        self.settings = QSettings("debug-assistant", "debug-assistant")  # 记忆窗口大小
 
         self._build_ui()
         self._restore_window_state()
         self.refresh_ports()
+        self._restore_net_settings()
 
         self.autosend_timer = QTimer(self)
         self.autosend_timer.timeout.connect(self.do_send)
@@ -310,6 +315,7 @@ class SerialAssistant(QMainWindow):
         body.setSpacing(12)
         body.addWidget(self._build_sidebar())
         body.addWidget(self._build_panes(), stretch=1)
+        self._apply_conn_mode()  # 构建完成后统一刷新一次模式相关可见性(含发送区目标栏)
 
     def _build_sidebar(self):
         """左侧设置栏:连接 / 接收设置 / 发送设置;窗口过矮时滚动,不挤压控件"""
@@ -351,6 +357,12 @@ class SerialAssistant(QMainWindow):
         grid = QGridLayout(box)
         grid.setVerticalSpacing(2)
 
+        # ---- 第一行:连接方式(串口 / TCP&UDP) ----
+        # ---- 第一行:连接类型下拉框(与串口选择同一行) ----
+        self.conn_type_combo = QComboBox()
+        self.conn_type_combo.addItems(["串口", "TCP Client", "TCP Server", "UDP"])
+        self.conn_type_combo.currentIndexChanged.connect(self._apply_conn_mode)
+
         self.port_combo = PortCombo(refresh=self.refresh_ports, popup_width=300)
 
         self.baud_combo = QComboBox()
@@ -380,6 +392,41 @@ class SerialAssistant(QMainWindow):
                       self.stopbit_combo, self.parity_combo, self.flow_combo):
             combo.setMinimumWidth(104)  # 保证"115200"等值完整显示
 
+        # ---- 串口参数子面板(行 1~5) ----
+        self.serial_widget = QWidget()
+        serial_grid = QGridLayout(self.serial_widget)
+        serial_grid.setContentsMargins(0, 0, 0, 0)
+        serial_grid.setVerticalSpacing(2)
+        for row, (title, widget) in enumerate([
+            ("波特率", self.baud_combo),
+            ("数据位", self.databit_combo),
+            ("停止位", self.stopbit_combo),
+            ("校验位", self.parity_combo),
+            ("流控", self.flow_combo),
+        ], start=0):
+            serial_grid.addWidget(QLabel(title), row, 0)
+            serial_grid.addWidget(widget, row, 1)
+        serial_grid.setColumnStretch(1, 1)
+
+        # ---- 网络参数子面板 ----
+        self.host_combo = PortCombo(refresh=self._refresh_local_addrs, popup_width=260)
+        self.host_combo.setEditable(True)  # TCP Client 时可手输远程主机
+        self.host_title = QLabel("本机地址")
+        self.port_edit = QLineEdit()
+        self.port_edit.setPlaceholderText("端口")
+        self.port_edit.setValidator(QIntValidator(1, 65535, self))
+
+        self.net_widget = QWidget()
+        net_grid = QGridLayout(self.net_widget)
+        net_grid.setContentsMargins(0, 0, 0, 0)
+        net_grid.setVerticalSpacing(2)
+        net_grid.addWidget(self.host_title, 0, 0)
+        net_grid.addWidget(self.host_combo, 0, 1)
+        net_grid.addWidget(QLabel("端口"), 1, 0)
+        net_grid.addWidget(self.port_edit, 1, 1)
+        net_grid.setColumnStretch(1, 1)
+        net_grid.setRowStretch(2, 1)  # 面板被撑高时多余空间留白在底部,行间距与串口模式一致
+
         self.open_btn = QPushButton("打开")
         self.open_btn.setObjectName("primary")
         self.open_btn.clicked.connect(self.toggle_port)
@@ -387,21 +434,125 @@ class SerialAssistant(QMainWindow):
         self.status_label = QLabel("● 已关闭")
         self.status_label.setStyleSheet(STATUS_CLOSED_STYLE)
 
-        grid.addWidget(QLabel("串口"), 0, 0)
-        grid.addWidget(self.port_combo, 0, 1)
-        for row, (title, widget) in enumerate([
-            ("波特率", self.baud_combo),
-            ("数据位", self.databit_combo),
-            ("停止位", self.stopbit_combo),
-            ("校验位", self.parity_combo),
-            ("流控", self.flow_combo),
-        ], start=1):
-            grid.addWidget(QLabel(title), row, 0)
-            grid.addWidget(widget, row, 1)
+        grid.addWidget(QLabel("连接"), 0, 0)
+        grid.addWidget(self.conn_type_combo, 0, 1)
+        grid.addWidget(self.port_combo, 1, 0, 1, 2)
+        grid.addWidget(self.serial_widget, 2, 0, 1, 2)
+        grid.addWidget(self.net_widget, 2, 0, 1, 2)
         grid.setColumnStretch(1, 1)
-        grid.addWidget(self.status_label, 6, 0, 1, 2)
-        grid.addWidget(self.open_btn, 7, 0, 1, 2)
+        # 弹性空行:网络模式行数少,由它吃掉多余高度,把状态/打开按钮推到最底部
+        self.net_filler = QWidget()
+        policy = self.net_filler.sizePolicy()
+        policy.setVerticalPolicy(QSizePolicy.Policy.Expanding)
+        self.net_filler.setSizePolicy(policy)
+        self.net_filler.setVisible(False)
+        grid.addWidget(self.net_filler, 3, 0, 1, 2)
+        grid.addWidget(self.status_label, 4, 0, 1, 2)
+        grid.addWidget(self.open_btn, 5, 0, 1, 2)
+
+        self.net_widget.setVisible(False)
+        self._apply_conn_mode()
+        # 以串口模式(行数最多)的推荐高度锁定连接栏最小高度,
+        # 切到 TCP/UDP 模式时高度不变,避免左栏抖动
+        box.setMinimumHeight(box.sizeHint().height())
         return box
+
+    # ---------- 连接方式 / 网络模式切换 ----------
+
+    def _is_serial_mode(self) -> bool:
+        return self.conn_type_combo.currentIndex() == 0
+
+    def _net_mode(self) -> str:
+        """当前网络模式:tcp-server / tcp-client / udp"""
+        return {
+            1: NetManager.MODE_TCP_CLIENT,
+            2: NetManager.MODE_TCP_SERVER,
+            3: NetManager.MODE_UDP,
+        }[self.conn_type_combo.currentIndex()]
+
+    def _apply_conn_mode(self):
+        """连接类型切换:显示对应参数面板并更新地址行"""
+        if not hasattr(self, "serial_widget"):  # 首个选项加入时信号早于界面构建完成
+            return
+        serial = self._is_serial_mode()
+        self.port_combo.setVisible(serial)
+        self.serial_widget.setVisible(serial)
+        self.net_widget.setVisible(not serial)
+        self.net_filler.setVisible(not serial)  # 弹性空行把状态/按钮推到底部
+        if not serial:
+            self._apply_net_fields()
+
+    def _apply_net_fields(self):
+        """按连接类型更新地址行:Server/UDP 选本地地址,Client 填远程地址(带历史)"""
+        if not hasattr(self, "host_combo"):
+            return
+        mode = self._net_mode()
+        client = mode == NetManager.MODE_TCP_CLIENT
+        self.host_title.setText("远程" if client else "本地")
+        self.host_combo.setEditable(client)
+        cur = self.host_combo.currentText()
+        self.host_combo.blockSignals(True)
+        self.host_combo.clear()
+        if client:
+            hosts = self.settings.value("net/remote_hosts", [], type=list)
+            self.host_combo.addItems(hosts or ["127.0.0.1"])
+            self.host_combo.lineEdit().setPlaceholderText("如 192.168.1.100")
+        else:
+            self.host_combo.addItems(local_addresses())
+        idx = self.host_combo.findText(cur)
+        self.host_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.host_combo.blockSignals(False)
+        self._update_target_bars()
+
+    def _refresh_local_addrs(self):
+        """点开地址下拉框时重新枚举本机地址,保留当前选中(TCP Client 为手输历史,不刷新)"""
+        if self.host_combo.isEditable():
+            return
+        current = self.host_combo.currentText()
+        self.host_combo.blockSignals(True)
+        self.host_combo.clear()
+        for addr in local_addresses():
+            self.host_combo.addItem(addr)
+        idx = self.host_combo.findText(current)
+        self.host_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.host_combo.blockSignals(False)
+
+    def _restore_net_settings(self):
+        """恢复上次使用的端口 / 远程主机 / UDP 远程主机 / 周期类输入"""
+        port = self.settings.value("net/port", "")
+        if port:
+            self.port_edit.setText(str(port))
+        self.remote_edit.addItems(self.settings.value("net/udp_remotes", [], type=list))
+        for key, edit in (("input/wrap_interval", self.wrap_interval_edit),
+                          ("input/loop_interval", self.interval_edit)):
+            val = self.settings.value(key, "")
+            if val:
+                edit.setText(str(val))
+
+    def _remember_net_settings(self):
+        """记录端口与远程主机(最多 8 条,去重)及周期类输入"""
+        for key, edit in (("input/wrap_interval", self.wrap_interval_edit),
+                          ("input/loop_interval", self.interval_edit)):
+            if edit.text().strip():
+                self.settings.setValue(key, edit.text().strip())
+        port = self.port_edit.text().strip()
+        if port:
+            self.settings.setValue("net/port", port)
+        host = self.host_combo.currentText().strip()
+        if self.host_combo.isEditable() and host:
+            hosts = [h for h in self.settings.value("net/remote_hosts", [], type=list) if h != host]
+            hosts.insert(0, host)
+            self.settings.setValue("net/remote_hosts", hosts[:8])
+        remote = self.remote_edit.currentText().strip()
+        if remote:
+            remotes = [r for r in self.settings.value("net/udp_remotes", [], type=list) if r != remote]
+            remotes.insert(0, remote)
+            self.settings.setValue("net/udp_remotes", remotes[:8])
+            idx = self.remote_edit.findText(remote)
+            if idx < 0:
+                self.remote_edit.insertItem(0, remote)
+                idx = 0
+            self.remote_edit.setCurrentIndex(idx)
 
     def _build_receive_options_group(self):
         box = QGroupBox("接收设置")
@@ -498,9 +649,47 @@ class SerialAssistant(QMainWindow):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
 
+        # 标题行:UDP 模式下远程主机栏与「数据发送」标签同一行,靠最右对齐
+        header = QHBoxLayout()
         title = QLabel("数据发送")
         title.setObjectName("pane_title")
-        lay.addWidget(title)
+        header.addWidget(title)
+        header.addStretch()
+
+        # UDP 远程主机 IP:端口(可输入,记住上次选项)
+        self.udp_target_bar = QWidget()
+        ut_lay = QHBoxLayout(self.udp_target_bar)
+        ut_lay.setContentsMargins(0, 0, 0, 0)
+        ut_lay.setSpacing(6)
+        remote_lbl = QLabel("远程主机")
+        remote_lbl.setObjectName("pane_title")
+        ut_lay.addWidget(remote_lbl)
+        self.remote_edit = QComboBox()
+        self.remote_edit.setEditable(True)
+        self.remote_edit.lineEdit().setPlaceholderText("如 192.168.1.100:8080")
+        self.remote_edit.setMinimumWidth(200)
+        ut_lay.addWidget(self.remote_edit)
+        self.udp_target_bar.setVisible(False)
+        header.addWidget(self.udp_target_bar)
+
+        # TCP Server 模式:选择发送目标客户端并可断开(与标题同一行,靠右)
+        self.server_target_bar = QWidget()
+        st_lay = QHBoxLayout(self.server_target_bar)
+        st_lay.setContentsMargins(0, 0, 0, 0)
+        st_lay.setSpacing(6)
+        client_lbl = QLabel("客户端")
+        client_lbl.setObjectName("pane_title")
+        st_lay.addWidget(client_lbl)
+        self.client_combo = QComboBox()
+        self.client_combo.setMinimumWidth(200)
+        st_lay.addWidget(self.client_combo)
+        self.disconnect_btn = QPushButton("断开")
+        self.disconnect_btn.setObjectName("small_btn")
+        self.disconnect_btn.clicked.connect(self.on_disconnect_client)
+        st_lay.addWidget(self.disconnect_btn)
+        self.server_target_bar.setVisible(False)
+        header.addWidget(self.server_target_bar)
+        lay.addLayout(header)
 
         row = QHBoxLayout()
         self.send_edit = QPlainTextEdit()
@@ -512,6 +701,8 @@ class SerialAssistant(QMainWindow):
         self.send_btn = QPushButton("发送")
         self.send_btn.setObjectName("primary")
         self.send_btn.setFixedWidth(96)
+        self.send_btn.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Expanding)
+        self.send_btn.setMinimumHeight(0)  # 高度跟随发送栏,与发送框同高
         self.send_btn.setEnabled(False)  # 打开串口后才可点击
         self.send_btn.clicked.connect(self.do_send)
         row.addWidget(self.send_edit, stretch=1)
@@ -543,10 +734,109 @@ class SerialAssistant(QMainWindow):
         return text[0] if text else None
 
     def toggle_port(self):
-        if self.ser is None:
-            self.open_port()
+        if self.ser is None and self.net is None:
+            if self._is_serial_mode():
+                self.open_port()
+            else:
+                self.open_net()
         else:
             self.close_port()
+            self.close_net()
+
+    def _set_conn_ui_open(self, opened: bool):
+        """打开/关闭时统一切换左侧栏可编辑控件与按钮外观"""
+        for w in (self.conn_type_combo, self.port_combo, self.baud_combo,
+                  self.databit_combo, self.stopbit_combo, self.parity_combo, self.flow_combo,
+                  self.host_combo, self.port_edit):
+            w.setEnabled(not opened)
+        self.open_btn.setText("关闭" if opened else "打开")
+        self.status_label.setText("● 已打开" if opened else "● 已关闭")
+        self.status_label.setStyleSheet(STATUS_OPEN_STYLE if opened else STATUS_CLOSED_STYLE)
+        self.open_btn.setStyleSheet(BTN_DANGER_STYLE if opened else "")
+
+    def open_net(self):
+        mode = self._net_mode()
+        host = self.host_combo.currentText().strip()
+        try:
+            port = int(self.port_edit.text().strip())
+        except ValueError:
+            QMessageBox.critical(self, "打开失败", "请输入有效端口号(1~65535)")
+            return
+        if mode == NetManager.MODE_TCP_CLIENT and not host:
+            QMessageBox.critical(self, "打开失败", "请输入远程主机")
+            return
+        self._remember_net_settings()
+        net = NetManager(self)
+        net.data_received.connect(self.on_net_rx)
+        net.clients_changed.connect(self.on_clients_changed)
+        net.error_occurred.connect(self.on_net_error)
+        net.established.connect(self.on_net_established)
+        if not net.start(mode, host, port):
+            net.deleteLater()
+            return
+        self.net = net
+        if mode == NetManager.MODE_TCP_CLIENT:
+            # 连接建立前暂不能发送
+            self.send_btn.setEnabled(False)
+            self.status_label.setText("● 连接中…")
+            self.status_label.setStyleSheet(STATUS_CLOSED_STYLE)
+            self.open_btn.setText("关闭")
+            self.open_btn.setStyleSheet(BTN_DANGER_STYLE)
+        else:
+            self._set_conn_ui_open(True)
+            self.send_btn.setEnabled(True)
+        self._update_target_bars()
+        verb = {"tcp-server": f"监听 {host or '0.0.0.0'}:{port}",
+                "tcp-client": f"连接 {host}:{port}",
+                "udp": f"绑定 {host or '0.0.0.0'}:{port}"}[mode]
+        self.statusBar().showMessage(verb, 3000)
+
+    def close_net(self):
+        if self.net is None:
+            return
+        self.net.stop()
+        self.net.deleteLater()
+        self.net = None
+        self._set_conn_ui_open(False)
+        self.send_btn.setEnabled(False)
+        self.client_combo.clear()
+        self._update_target_bars()
+
+    def on_net_established(self):
+        if self.net is None:
+            return
+        self._set_conn_ui_open(True)
+        self.send_btn.setEnabled(True)
+
+    def on_net_error(self, msg: str):
+        self.close_net()
+        QMessageBox.critical(self, "网络错误", msg)
+
+    def on_clients_changed(self, peers: list):
+        """TCP Server 客户端列表变化:首项为全部连接计数"""
+        self.client_combo.blockSignals(True)
+        self.client_combo.clear()
+        self.client_combo.addItem(f"全部({len(peers)}个连接)", None)
+        for p in peers:
+            self.client_combo.addItem(p, p)
+        self.client_combo.blockSignals(False)
+
+    def on_disconnect_client(self):
+        if self.net is None or self.net.mode != NetManager.MODE_TCP_SERVER:
+            return
+        peer = self.client_combo.currentData()
+        self.net.disconnect_client(peer)  # None/空串表示断开全部
+
+    def _update_target_bars(self):
+        """按当前连接模式显示数据发送区的目标栏"""
+        if not hasattr(self, "server_target_bar"):
+            return
+        net_mode = self.net.mode if self.net is not None else self._net_mode()
+        net = not self._is_serial_mode()
+        self.server_target_bar.setVisible(net and net_mode == NetManager.MODE_TCP_SERVER)
+        self.udp_target_bar.setVisible(net and net_mode == NetManager.MODE_UDP)
+        if net and net_mode == NetManager.MODE_TCP_SERVER and self.client_combo.count() == 0:
+            self.on_clients_changed([])
 
     def open_port(self):
         try:
@@ -571,13 +861,7 @@ class SerialAssistant(QMainWindow):
 
         self.rx_count = self.tx_count = 0
         self._update_counters()
-        for w in (self.port_combo, self.baud_combo, self.databit_combo,
-                  self.stopbit_combo, self.parity_combo, self.flow_combo):
-            w.setEnabled(False)
-        self.open_btn.setText("关闭")
-        self.status_label.setText("● 已打开")
-        self.status_label.setStyleSheet(STATUS_OPEN_STYLE)
-        self.open_btn.setStyleSheet(BTN_DANGER_STYLE)  # 打开后按钮变红色(关闭操作)
+        self._set_conn_ui_open(True)  # 打开后按钮变红色(关闭操作)
         self.send_btn.setEnabled(True)
         self.statusBar().showMessage(f"已打开 {self.ser.port} @ {self.ser.baudrate}", 3000)
 
@@ -594,13 +878,7 @@ class SerialAssistant(QMainWindow):
             except serial.SerialException:
                 pass
             self.ser = None
-        for w in (self.port_combo, self.baud_combo, self.databit_combo,
-                  self.stopbit_combo, self.parity_combo, self.flow_combo):
-            w.setEnabled(True)
-        self.open_btn.setText("打开")
-        self.status_label.setText("● 已关闭")
-        self.status_label.setStyleSheet(STATUS_CLOSED_STYLE)
-        self.open_btn.setStyleSheet("")  # 恢复蓝色主按钮样式
+        self._set_conn_ui_open(False)
         self.send_btn.setEnabled(False)
 
     def on_serial_error(self, msg: str):
@@ -628,6 +906,12 @@ class SerialAssistant(QMainWindow):
     # ---------- 收发 ----------
 
     def on_rx(self, data: bytes):
+        self._handle_rx(data, "")
+
+    def on_net_rx(self, data: bytes, peer: str):
+        self._handle_rx(data, peer)
+
+    def _handle_rx(self, data: bytes, peer: str):
         if self.pause_check.isChecked():
             return  # 暂停:不再接收数据
         self.rx_count += len(data)
@@ -636,23 +920,23 @@ class SerialAssistant(QMainWindow):
             raw = to_hex_display(data)
         else:
             raw = self._rx_decoder.decode(data)  # 增量解码,半字符留到下包
-        text = self._log_prefix("RX", self.rx_encoding) + raw if self.timestamp_check.isChecked() else raw
+        text = raw
+        if self.timestamp_check.isChecked():
+            text = self._log_prefix("RX", self.rx_encoding, peer) + raw
         self._write_log(raw, text)  # 记录文件按所选类型存纯数据或带前缀行
         self._append_receive(text)
 
-    def _log_prefix(self, direction: str, enc: str) -> str:
+    def _log_prefix(self, direction: str, enc: str, peer: str = "") -> str:
         name = "GBK" if enc == "gbk" else "UTF8"
-        return f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] [{direction}][{name}] "
+        suffix = f"[{peer}] " if peer else ""  # 网络模式带上对端 IP:端口
+        return (f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] "
+                f"[{direction}][{name}]{suffix}")
 
     def _write_log(self, raw: str, prefixed: str):
         f = self._log_file
         if f is not None:
             f.write((prefixed if self._log_kind == "log" else raw) + "\n")
             f.flush()
-
-    def _log_prefix(self, direction: str, enc: str) -> str:
-        name = "GBK" if enc == "gbk" else "UTF8"
-        return f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] [{direction}][{name}] "
 
     # ---------- 字符集右键菜单(接收框/发送框各自独立) ----------
 
@@ -766,8 +1050,8 @@ class SerialAssistant(QMainWindow):
         edit.insertPlainText("\n")
 
     def do_send(self):
-        if self.ser is None:
-            self.statusBar().showMessage("请先打开串口", 3000)
+        if self.ser is None and self.net is None:
+            self.statusBar().showMessage("请先打开连接", 3000)
             return
         if self.file_check.isChecked():  # 文件数据源:直接发送文件内容
             if not self._send_file_path:
@@ -805,12 +1089,23 @@ class SerialAssistant(QMainWindow):
             data += b"\r\n"
         if self.checksum_check.isChecked():  # 自动校验:尾部追加校验字节
             data = checksum_bytes(data, self.checksum_combo.currentText())
-        n = self.worker.write(data)
+        peer = ""
+        if self.net is not None:  # 网络模式:确定发送目标
+            if self.net.mode == NetManager.MODE_TCP_SERVER:
+                peer = self.client_combo.currentData() or ""  # 空=发给全部客户端
+            elif self.net.mode == NetManager.MODE_UDP:
+                peer = self.remote_edit.currentText().strip()
+                if not peer:
+                    self.statusBar().showMessage("请先填写远程主机 IP:端口", 4000)
+                    return
+            n = self.net.write(data, peer or None)
+        else:
+            n = self.worker.write(data)
         if n > 0:
             self.tx_count += n
             self._update_counters()
             if self.timestamp_check.isChecked():  # 日志模式:发送也回显一行
-                line = self._log_prefix("TX", self.tx_encoding) + sent
+                line = self._log_prefix("TX", self.tx_encoding, peer) + sent
                 self._append_receive(line)
                 self._write_log(sent, line)
             else:
@@ -836,9 +1131,9 @@ class SerialAssistant(QMainWindow):
 
     def on_autosend_toggled(self, on: bool):
         if on:
-            if self.ser is None:
+            if self.ser is None and self.net is None:
                 self.autosend_check.setChecked(False)
-                self.statusBar().showMessage("请先打开串口再启用循环发送", 4000)
+                self.statusBar().showMessage("请先打开连接再启用循环发送", 4000)
                 return
             self.autosend_timer.start(self._loop_interval_ms())
         else:
@@ -880,9 +1175,11 @@ class SerialAssistant(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent):
         self.close_port()
+        self.close_net()
         if self._log_file is not None:  # 关窗时收尾记录文件
             self._log_file.close()
             self._log_file = None
+        self._remember_net_settings()  # 记住端口/地址/周期类输入
         self.settings.setValue("window/size", self.size())  # 记住窗口大小
         self.settings.setValue("window/splitter", self.splitter.sizes())
         super().closeEvent(event)
