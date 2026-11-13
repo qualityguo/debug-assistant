@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sys
+import time
 
 from PyQt6.QtCore import QBuffer, QTimer
 from PyQt6.QtWidgets import QApplication, QGridLayout, QLayout, QWidget
@@ -118,17 +119,20 @@ def _widget_text(w: QWidget) -> str:
 
 def dump_widget(w: QWidget, win: QWidget, out: list, grid_cells: dict) -> None:
     """递归导出控件;grid_cells 由 build_grid_index 填充:widget -> (row,col,rs,cs,align)"""
-    if not w.isVisible() and not w.isVisibleTo(win):
-        vis = False
-    else:
-        vis = True
-    pos = w.mapTo(win, w.rect().topLeft())
+    # 严格用 isVisible():isVisibleTo 不检查祖先是否隐藏,会把隐藏面板的子控件
+    # 误标为可见,而从未显示过的控件保留 Qt 默认几何 640×480,产生误导性色块
+    vis = w.isVisible()
+    laid_out = vis or (w.width(), w.height()) != (640, 480) or w is win
+    pos = w.mapTo(win, w.rect().topLeft()) if laid_out else None
     rec = {
         "cls": type(w).__name__,
         "name": w.objectName() or "",
         "text": _widget_text(w),
         "visible": vis,
-        "x": pos.x(), "y": pos.y(), "w": w.width(), "h": w.height(),
+        # 从未参与布局的控件几何是垃圾值(默认 640×480),标记 laid=false 供查看器降级显示
+        "laid": laid_out,
+        "x": pos.x() if pos else 0, "y": pos.y() if pos else 0,
+        "w": w.width() if laid_out else 0, "h": w.height() if laid_out else 0,
         "hint": [w.sizeHint().width(), w.sizeHint().height()],
         "min": [w.minimumWidth(), w.minimumHeight()],
         "max": [w.maximumWidth(), w.maximumHeight()],
@@ -217,19 +221,27 @@ def main() -> None:
     mod_name, cls_name = target.split(":")
     win_cls = getattr(importlib.import_module(mod_name), cls_name)
 
+    def wait_layout(ms=120):
+        """轮询事件循环等布局稳定。
+
+        不能用 singleShot+app.exec():quit() 退出后窗口会被隐藏,
+        之后采样的几何全是隐藏前的残留值(从未显示的控件则保留默认 640×480)
+        """
+        t0 = time.time()
+        while time.time() - t0 < ms / 1000:
+            app.processEvents()
+            time.sleep(0.005)
+
     def new_window():
-        """每个状态用全新窗口实例,避免状态互相污染"""
+        """全新窗口实例,避免状态互相污染"""
         w = win_cls()
         w.show()
-        app.processEvents()
-        QTimer.singleShot(80, lambda: app.quit())
-        app.exec()
-        app.processEvents()
+        wait_layout()
         return w
 
     def settle_and_dump(win):
         """等布局稳定后取样一个状态"""
-        app.processEvents()
+        wait_layout()
         widgets: list = []
         grid_cells: dict = {}
         dump_widget(win, win, widgets, grid_cells)
@@ -290,8 +302,7 @@ def main() -> None:
                 apply_ops(ops)
             elif script:
                 exec(script, {"win": win, "app": app})
-            QTimer.singleShot(80, lambda: app.quit())  # 等布局稳定
-            app.exec()
+            wait_layout()  # 等布局稳定(不能 quit 事件循环,窗口会隐藏)
             pages.append({"name": name, "widgets": settle_and_dump(win),
                           "shot": grab_b64(win)})
             print(f"  状态[{name}] 控件 {len(pages[-1]['widgets'])} 个")
@@ -308,10 +319,7 @@ def main() -> None:
 
     if args.script:
         exec(args.script, {"win": win, "app": app})
-        app.processEvents()
-    QTimer.singleShot(100, lambda: app.quit())
-    app.exec()
-    app.processEvents()
+    wait_layout()
 
     widgets: list = []
     grid_cells: dict = {}

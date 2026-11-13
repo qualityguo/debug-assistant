@@ -157,6 +157,7 @@ function render(){
   const ordered = [...curWidgets()].map((wd,i)=>({wd,i}))
     .sort((a,b) => (b.wd.layout?1:0)-(a.wd.layout?1:0));
   ordered.forEach(({wd, i}) => {
+    if (!wd.laid) return;  // 从未参与布局(隐藏面板等),几何是默认垃圾值,不画
     if (!wd.visible && !showHidden) return;
     if (!enabled[wd.cls]) return;
     const c = clsColor(wd.cls);
