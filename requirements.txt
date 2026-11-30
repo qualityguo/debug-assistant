@@ -1,2 +1,5 @@
 PyQt6>=6.12
-pyserial>=3.5
+pyserial>=3.5   # 串口收发 + MCP transport_list 枚举串口
+paramiko>=3.4   # 终端页 SSH 模式
+pyte>=0.8       # 终端页 ANSI 终端仿真
+mcp>=2.3        # MCP 服务(debug_assistant/mcp),仅需官方 SDK,无 Qt 依赖

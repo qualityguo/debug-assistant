@@ -50,6 +50,7 @@ PARITY = [("None", serial.PARITY_NONE), ("Even", serial.PARITY_EVEN), ("Odd", se
 FLOW_CONTROL = [("无", False, False), ("硬件 RTS/CTS", True, False), ("软件 XON/XOFF", False, True)]
 
 MAX_TEXT_LEN = 2_000_000  # 接收区字符上限,防止长时间运行内存膨胀
+RX_BURST_MS = 50  # 接收分包合并窗口:字节流空闲该时长才认定一帧结束(串口/网络按到达时刻分片,需聚帧)
 
 # 状态药丸 / 串口开关按钮的视觉状态(纯外观,不影响逻辑)
 STATUS_CLOSED_STYLE = ("color:#8a93a3; background:#f1f3f7; "
@@ -73,7 +74,7 @@ QGroupBox, QFrame#card {
 }
 QGroupBox {
     margin-top: 2px;
-    padding: 12px 0px 3px 0px;  /* 左右留默认边距,避免叠加撑破窄栏 */
+    padding: 20px 0px 4px 0px;  /* 顶部留白加大:组标题与首行控件(ASCII 等)拉开间距 */
 }
 QGroupBox::title {
     subcontrol-origin: border;
@@ -239,6 +240,18 @@ def _make_check_png() -> str:
     return path
 
 
+def report_page_error(page, where: str, msg: str):
+    """页面连接类错误的非模态上报:状态栏长消息 + 状态标签置红。
+
+    连接/收发错误绝不弹模态框:模态会阻塞 GUI 主线程,令 AI 的 IPC 通道
+    (5s 超时)整体卡死,无人值守调试直接瘫痪;状态栏对人也足够醒目。"""
+    page.status_message.emit(f"{where}: {msg}", 8000)
+    label = getattr(page, "status_label", None)
+    if label is not None:
+        label.setText("● 错误")
+        label.setStyleSheet(STATUS_CLOSED_STYLE)
+
+
 class PortCombo(QComboBox):
     """串口下拉框:每次点开时自动重新扫描设备列表;弹出列表可加宽"""
 
@@ -273,9 +286,14 @@ class SendReceivePage(QWidget):
         self.rx_encoding = "gbk"   # 接收框右键可切的字符集,默认 ASCII(GBK)
         self.tx_encoding = "gbk"   # 发送框独立设置,默认 ASCII(GBK)
         self._rx_decoder = codecs.getincrementaldecoder("gbk")(errors="replace")  # 跨包解码
+        self._rx_pending = bytearray()  # 分包合并缓冲:一次性写入日志的原始字节
+        self._rx_pending_ts = None  # 首字节到达时刻,日志时间戳用它
+        self._rx_pending_peer = ""  # 首字节来源对端
         self.net = None  # 网络模式下的 NetManager,None 表示未连接
         self._net_peer_rx = ""  # 当前帧来源对端(TCP Server / UDP),供日志模式使用
         self.settings = QSettings("debug-assistant", "debug-assistant")
+        from .ipc import TapBuffer
+        self.tap = TapBuffer()  # AI 远程读取的原始 RX 字节流(人机共享屏幕)
 
         self._build_ui()
         self._restore_splitter()
@@ -289,6 +307,11 @@ class SendReceivePage(QWidget):
         self.wrap_timer = QTimer(self)
         self.wrap_timer.setSingleShot(True)
         self.wrap_timer.timeout.connect(self._wrap_newline)
+
+        # 分包合并:每次读到的字节先攒着,空闲 RX_BURST_MS 才落一条日志
+        self.rx_burst_timer = QTimer(self)
+        self.rx_burst_timer.setSingleShot(True)
+        self.rx_burst_timer.timeout.connect(self._flush_rx_burst)
 
         # 页面级快捷键:多实例并存时只有聚焦页触发
         send_shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
@@ -563,6 +586,7 @@ class SendReceivePage(QWidget):
         self.wrap_interval_edit.setEnabled(False)
         self.wrap_check.toggled.connect(self.wrap_interval_edit.setEnabled)
         self.timestamp_check = QCheckBox("日志模式")  # 前缀:时间戳+收发方向+字符集
+        self.timestamp_check.setChecked(True)  # 日志功能默认打开:收发日志带时间戳前缀
         self.record_check = QCheckBox("记录")  # 勾选后选数据文件或日志文件落盘
         self.record_check.toggled.connect(self.on_record_toggled)
         self.pause_check = QCheckBox("暂停显示")  # 勾选后不再接收数据
@@ -628,6 +652,7 @@ class SendReceivePage(QWidget):
 
         self.receive_edit = QPlainTextEdit()
         self.receive_edit.setReadOnly(True)
+        self.receive_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)  # 长日志不折行,避免时间戳相同的单条日志在空格处被视觉拆成多行
         self.receive_edit.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.receive_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.receive_edit.customContextMenuRequested.connect(self._show_rx_menu)
@@ -753,10 +778,10 @@ class SendReceivePage(QWidget):
         try:
             port = int(self.port_edit.text().strip())
         except ValueError:
-            QMessageBox.critical(self, "打开失败", "请输入有效端口号(1~65535)")
+            report_page_error(self, "打开失败", "请输入有效端口号(1~65535)")
             return
         if mode == NetManager.MODE_TCP_CLIENT and not host:
-            QMessageBox.critical(self, "打开失败", "请输入远程主机")
+            report_page_error(self, "打开失败", "请输入远程主机")
             return
         self._remember_net_settings()
         net = NetManager(self)
@@ -787,6 +812,7 @@ class SendReceivePage(QWidget):
     def close_net(self):
         if self.net is None:
             return
+        self._flush_rx_burst()  # 把合并中的尾包落日志再断开
         self.net.stop()
         self.net.deleteLater()
         self.net = None
@@ -803,7 +829,7 @@ class SendReceivePage(QWidget):
 
     def on_net_error(self, msg: str):
         self.close_net()
-        QMessageBox.critical(self, "网络错误", msg)
+        report_page_error(self, "网络错误", msg)
 
     def on_clients_changed(self, peers: list):
         """TCP Server 客户端列表变化:首项为全部连接计数"""
@@ -844,7 +870,7 @@ class SendReceivePage(QWidget):
                 timeout=0.05,
             )
         except (serial.SerialException, ValueError, OSError) as e:
-            QMessageBox.critical(self, "打开串口失败", str(e))
+            report_page_error(self, "打开串口失败", str(e))
             return
 
         self.worker = SerialWorker(self.ser)
@@ -861,6 +887,7 @@ class SendReceivePage(QWidget):
     def close_port(self):
         if self.autosend_check.isChecked():
             self.autosend_check.setChecked(False)
+        self._flush_rx_burst()  # 把合并中的尾包落日志再关串口
         if self.worker:
             self.worker.stop()
             self.worker.wait(2000)
@@ -876,7 +903,7 @@ class SendReceivePage(QWidget):
 
     def on_serial_error(self, msg: str):
         self.close_port()
-        QMessageBox.critical(self, "串口错误", msg)
+        report_page_error(self, "串口错误", msg)
 
     def refresh_ports(self):
         """重新扫描串口设备;保留当前选中,数量变化时才提示"""
@@ -905,24 +932,45 @@ class SendReceivePage(QWidget):
         self._handle_rx(data, peer)
 
     def _handle_rx(self, data: bytes, peer: str):
+        self.tap.feed(data)  # AI 远程读取(与界面显示并行,不受暂停影响)
         if self.pause_check.isChecked():
             return  # 暂停:不再接收数据
         self.rx_count += len(data)
         self._update_counters()
+        if self._rx_pending and peer != self._rx_pending_peer:
+            self._flush_rx_burst()  # 来源对端变了:旧包先落日志,不和别的对端混成一行
+        if not self._rx_pending:
+            self._rx_pending_ts = datetime.now()
+            self._rx_pending_peer = peer
+        self._rx_pending += data
+        self.rx_burst_timer.start(RX_BURST_MS)  # 字节持续到达则不断顺延,空闲才算一帧结束
+
+    def _flush_rx_burst(self):
+        """把合并缓冲里的字节解码并写入日志/记录文件(空闲 RX_BURST_MS 后触发)"""
+        self.rx_burst_timer.stop()
+        data = bytes(self._rx_pending)
+        self._rx_pending.clear()
+        peer, ts = self._rx_pending_peer, self._rx_pending_ts
+        self._rx_pending_ts = None
+        if not data:
+            return
+        if self.pause_check.isChecked():
+            return  # 暂停期间到点的帧直接丢弃,保持显示冻结
         if self.rx_hex_radio.isChecked():
             raw = to_hex_display(data)
         else:
             raw = self._rx_decoder.decode(data)  # 增量解码,半字符留到下包
         text = raw
         if self.timestamp_check.isChecked():
-            text = self._log_prefix("RX", self.rx_encoding, peer) + raw
+            text = self._log_prefix("RX", self.rx_encoding, peer, ts) + raw
         self._write_log(raw, text)  # 记录文件按所选类型存纯数据或带前缀行
         self._append_receive(text)
 
-    def _log_prefix(self, direction: str, enc: str, peer: str = "") -> str:
+    def _log_prefix(self, direction: str, enc: str, peer: str = "", ts: datetime | None = None) -> str:
         name = "GBK" if enc == "gbk" else "UTF8"
         suffix = f"[{peer}] " if peer else ""  # 网络模式带上对端 IP:端口
-        return (f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] "
+        now = ts or datetime.now()
+        return (f"[{now.strftime('%H:%M:%S.%f')[:-3]}] "
                 f"[{direction}][{name}]{suffix}")
 
     def _write_log(self, raw: str, prefixed: str):
@@ -962,6 +1010,7 @@ class SendReceivePage(QWidget):
 
     def _set_encoding(self, which: str, enc: str):
         if which == "rx":
+            self._flush_rx_burst()  # 旧编码攒下的字节按旧编码落盘,再换解码器
             self.rx_encoding = enc
             self._rx_decoder = codecs.getincrementaldecoder(enc)(errors="replace")
         else:
@@ -1135,6 +1184,8 @@ class SendReceivePage(QWidget):
     # ---------- 接收区操作 ----------
 
     def receive_edit_clear(self):
+        self._rx_pending.clear()  # 清屏连带丢弃还没落日志的合并字节,避免清完又冒出来
+        self.rx_burst_timer.stop()
         self.receive_edit.clear()
 
     def save_receive(self):

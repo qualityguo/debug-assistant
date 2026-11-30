@@ -51,6 +51,7 @@ from .send_receive import (
     STYLE,
     PortCombo,
     _make_check_png,
+    report_page_error,
 )
 from .worker import SerialWorker
 
@@ -79,8 +80,8 @@ class _LogScrubber:
 
     _GROUND, _ESC, _CSI, _ESC_INT, _OSC, _OSC_ESC = range(6)
 
-    def __init__(self):
-        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    def __init__(self, encoding: str = "utf-8"):
+        self._decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
         self._state = self._GROUND
 
     def feed(self, data: bytes) -> str:
@@ -356,12 +357,18 @@ class TerminalPage(QWidget):
         self._scrubber = _LogScrubber()  # 记录用:字节流 -> 可读文本
         self._last_port_count = None  # 上次扫描到的串口数量,用于去重提示
         self._ever_data = False   # 本次打开以来是否收到过数据(决定空态提示)
+        self._last_target = None  # 上次连接目标(串口@波特率 / ssh://user@host:port);同目标重连保留画面
         self._cursor_visible = True  # 闪烁光标当前相位
+        self._last_render_lines = None  # 上一帧渲染的行数(回看锚定用)
         self.settings = QSettings("debug-assistant", "debug-assistant")
 
-        self.screen = pyte.Screen(80, 24)
+        # HistoryScreen:滚出屏幕顶部的行进入 history.top(带样式),终端从此可上滚回看;
+        # reset() 会连 history 一起清,与"换目标才清屏"的语义一致
+        self.screen = pyte.HistoryScreen(80, 24, history=2000)
         self.stream = pyte.ByteStream()
         self.stream.attach(self.screen)
+        from .ipc import TapBuffer
+        self.tap = TapBuffer()  # AI 远程读取的原始 RX 字节流(人机共享屏幕)
 
         self._build_ui()
         self.refresh_ports()
@@ -595,7 +602,7 @@ class TerminalPage(QWidget):
                 timeout=0.05,
             )
         except (serial.SerialException, ValueError, OSError) as e:
-            QMessageBox.critical(self, "打开串口失败", str(e))
+            report_page_error(self, "打开串口失败", str(e))
             return
 
         self.worker = SerialWorker(self.ser)
@@ -603,7 +610,12 @@ class TerminalPage(QWidget):
         self.worker.error_occurred.connect(self.on_serial_error)
         self.worker.start()
 
-        self._reset_terminal()
+        # 只在目标变化时清屏:关闭→重连同一串口保留原画面(bug 修复:
+        # 此前每次 open 都无条件 _reset_terminal,重连即丢历史,与 close 保留画面相矛盾)
+        target = f"serial:{self.ser.port}@{self.ser.baudrate}"
+        if self._last_target != target:
+            self._reset_terminal()
+        self._last_target = target
         self._set_conn_ui_open(True)
         self._cursor_timer.start()
         self.status_message.emit(f"已打开 {self.ser.port} @ {self.ser.baudrate}", 3000)
@@ -614,10 +626,10 @@ class TerminalPage(QWidget):
         try:
             port = int(self.ssh_port_edit.text().strip())
         except ValueError:
-            QMessageBox.critical(self, "打开失败", "请输入有效端口号(1~65535)")
+            report_page_error(self, "打开失败", "请输入有效端口号(1~65535)")
             return
         if not host:
-            QMessageBox.critical(self, "打开失败", "请输入主机地址")
+            report_page_error(self, "打开失败", "请输入主机地址")
             return
         self._remember_ssh_settings(host, port, user)
         cols, rows = self._term_size()
@@ -626,7 +638,11 @@ class TerminalPage(QWidget):
         ssh.established.connect(lambda w=ssh: self.on_ssh_established(w))
         ssh.error_occurred.connect(lambda msg, w=ssh: self.on_ssh_error(msg, w))
         self.ssh = ssh
-        self._reset_terminal()
+        # 只在目标变化时清屏:重连同一 SSH 会话保留原画面(同 open_port 的 bug 修复)
+        target = f"ssh://{user}@{host}:{port}"
+        if self._last_target != target:
+            self._reset_terminal()
+        self._last_target = target
         ssh.start()
         self._set_conn_ui_open(True, connecting=True)
         self._cursor_timer.start()
@@ -643,7 +659,7 @@ class TerminalPage(QWidget):
         if w is not self.ssh:
             return  # 已关闭的旧线程晚到的错误不再弹窗
         self.close_conn()
-        QMessageBox.critical(self, "SSH 错误", msg)
+        report_page_error(self, "SSH 错误", msg)
 
     def close_conn(self):
         if self.worker:
@@ -667,7 +683,7 @@ class TerminalPage(QWidget):
 
     def on_serial_error(self, msg: str):
         self.close_conn()
-        QMessageBox.critical(self, "串口错误", msg)
+        report_page_error(self, "串口错误", msg)
 
     def _set_conn_ui_open(self, opened: bool, connecting: bool = False):
         """打开/关闭时统一切换左侧栏可编辑控件与按钮外观"""
@@ -724,6 +740,7 @@ class TerminalPage(QWidget):
 
     def _feed(self, data: bytes):
         self._ever_data = True
+        self.tap.feed(data)  # AI 远程读取(与终端渲染并行)
         self.stream.feed(data)
         if self._log_file is not None:
             try:
@@ -734,7 +751,8 @@ class TerminalPage(QWidget):
         self._render_timer.start()
 
     def _reset_terminal(self):
-        """打开新连接前清屏重来"""
+        """打开新连接前清屏重来(仅在目标变化时被调用):
+        HistoryScreen.reset() 连同滚动历史一起清空,新目标从零开始"""
         self._ever_data = False
         self.screen.reset()
         self.terminal.clear()
@@ -787,30 +805,42 @@ class TerminalPage(QWidget):
         edit = self.terminal
         sb = edit.verticalScrollBar()
         follow = sb.value() >= sb.maximum() - 4  # 用户没往上翻就跟随底部
-        edit.setHtml(self._screen_html())
+        prev_lines = self._last_render_lines
+        html = self._screen_html()
+        edit.setHtml(html)
+        lines = html.count("<br>") + 1
         if follow:
             sb.setValue(sb.maximum())
+        elif prev_lines is not None and lines > prev_lines:
+            # 回看锚定:新行插入在文档顶部(history 在上),按行高补偿滚动位置,
+            # 用户正在看的行保持不动,不会被新输出拽走
+            sb.setValue(sb.value() + (lines - prev_lines) * edit.fontMetrics().lineSpacing())
+        self._last_render_lines = lines
 
     def _blink_cursor(self):
-        """光标闪烁:明/暗切换;页面不在前台时只翻相位不重绘,回到前台下一拍恢复绘制"""
+        """光标闪烁:明/暗切换;页面不在前台或用户正上滚回看时不重绘
+        (带滚动历史后整页 HTML 重绘变重,回看时光标也不在视口内,跳过)"""
         self._cursor_visible = not self._cursor_visible
-        if self.terminal.isVisible():
+        sb = self.terminal.verticalScrollBar()
+        if self.terminal.isVisible() and sb.value() >= sb.maximum() - 4:
             self.render_screen()
 
     def _screen_html(self) -> str:
-        """把 pyte 屏幕缓冲转成带颜色的 HTML;空白符用 &nbsp; 保证等宽对齐"""
+        """把 pyte 屏幕缓冲转成带颜色的 HTML;空白符用 &nbsp; 保证等宽对齐。
+        文档 = history.top(滚出屏幕的历史行,同样带样式) + 当前屏,行序自顶向下"""
         if not self._ever_data:
             return ('<span style="color:#6e7780;">未连接 —— 在左侧选择「串口 / SSH」并点击「打开」。<br>'
                     '连接后直接在黑框内键入:Enter 发送,Ctrl+C 中断,Ctrl+V 粘贴。</span>')
         scr = self.screen
         cur = scr.cursor
+        hist = list(scr.history.top)
+        cursor_row = len(hist) + cur.y  # 光标在「历史+当前屏」文档中的行号
         rows = []
-        for y in range(scr.lines):
-            row = scr.buffer[y]
+        for idx, row in enumerate(hist + [scr.buffer[y] for y in range(scr.lines)]):
             end = scr.columns
             while end > 0 and row[end - 1].data == " ":
                 end -= 1  # 裁掉行尾空白
-            at_cursor_row = y == cur.y and not cur.hidden and self._cursor_visible
+            at_cursor_row = idx == cursor_row and not cur.hidden and self._cursor_visible
             if at_cursor_row:
                 end = max(end, min(cur.x + 1, scr.columns))  # 光标行至少画到光标处
             parts = []

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """主窗口:标签壳,装载页面插件实例(每个标签页一个独立实例,加号新建)"""
 
+import sys
+
 from PyQt6.QtCore import QPoint, QSettings, QSize, Qt
 from PyQt6.QtGui import QCloseEvent, QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
@@ -123,6 +125,18 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._restore_tabs()
 
+        # AI 远程操作服务(人机共享屏幕):套接字被占(多开)时静默跳过
+        from .ipc import GuiIpcServer
+        self._ipc = GuiIpcServer(self)
+        try:
+            self._ipc.start()
+        except OSError as e:
+            print(f"IPC 服务未启动: {e}", file=sys.stderr)
+
+    def ipc_entries(self):
+        """当前页面与标签标题(供 AI 经 IPC 枚举操作)"""
+        return [(self.stack.widget(i), self.tabs.tabText(i)) for i in range(self.stack.count())]
+
     # ---------- UI ----------
 
     def _build_ui(self):
@@ -201,10 +215,11 @@ class MainWindow(QMainWindow):
     def current_page(self):
         return self.stack.currentWidget()
 
-    def close_tab(self, index: int):
-        """关闭标签;页面连接未断开时先弹确认"""
+    def close_tab(self, index: int, confirm: bool = True):
+        """关闭标签;页面连接未断开时先弹确认
+        (confirm=False 供 AI 经 IPC 远程关闭:跳过模态弹窗,连接随 shutdown 自动断开)"""
         page = self.stack.widget(index)
-        if getattr(page, "is_connected", False):
+        if confirm and getattr(page, "is_connected", False):
             ret = QMessageBox.question(
                 self, "关闭标签", "该标签的连接尚未断开,确认关闭?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
@@ -285,6 +300,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent):
         """关窗记忆:窗口大小 + 标签列表(插件 key 与标题)+ 当前索引,再逐页收尾"""
+        self._ipc.stop()  # 停掉 AI 远程操作服务
         keys, titles = [], []
         for i in range(self.tabs.count()):
             keys.append(getattr(self.stack.widget(i), "plugin_key", ""))

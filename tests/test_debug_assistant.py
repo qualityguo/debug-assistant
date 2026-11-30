@@ -74,9 +74,12 @@ while time.time() < deadline and win.rx_count < len(payload.encode("utf-8")):
     app.processEvents()
     time.sleep(0.02)
 check(f"接收 RX 计数 = {win.rx_count}", win.rx_count == len(payload.encode("utf-8")))
-# 串口数据分片到达,每片独立成行且带日志前缀(时间戳+方向+字符集),剥掉前缀拼接再匹配
+# 串口数据分片到达,空闲后合并成一帧写入,带日志前缀(时间戳+方向+字符集);剥掉前缀拼接再匹配
 import re
 
+deadline = time.time() + 2
+while time.time() < deadline and not win.receive_edit.toPlainText():
+    app.processEvents(); time.sleep(0.02)
 contents = "".join(
     re.sub(r"^\[[^\]]*\](\s*\[[^\]]*\])* ?", "", line)
     for line in win.receive_edit.toPlainText().splitlines()
@@ -121,6 +124,9 @@ win.pause_check.setChecked(False)
 os.write(master_fd, b"RESUME")
 t = time.time() + 2
 while time.time() < t and win.rx_count == paused_before:
+    app.processEvents(); time.sleep(0.02)
+deadline = time.time() + 2
+while time.time() < deadline and ("RESUME" not in win.receive_edit.toPlainText().replace("\n", "")):
     app.processEvents(); time.sleep(0.02)
 check("取消暂停恢复接收", win.rx_count > paused_before and "RESUME" in win.receive_edit.toPlainText().replace("\n", ""))
 
@@ -289,7 +295,9 @@ while time.time() < deadline and "PING" not in pa.receive_edit.toPlainText():
 check("跨实例收到数据", "PING" in pa.receive_edit.toPlainText())
 check("实例1 收计数独增", pa.rx_count == 4 and pa.tx_count == 0)
 check("实例2 发计数独增", pb.tx_count == 4 and pb.rx_count == 0)
-check("实例2 自身未收到回显", pb.receive_edit.toPlainText() == "")
+# 日志模式默认开:实例2 日志框只有自己发送的 TX 回显行,没有从网络收到的 RX 行
+check("实例2 自身未收到回显(仅 TX 回显,无 RX)",
+      "TX" in pb.receive_edit.toPlainText() and "RX" not in pb.receive_edit.toPlainText())
 
 # 关窗记忆:保存标签列表,新壳恢复;随后清掉测试写入的记忆,不污染真实配置
 shell.close()
@@ -419,15 +427,35 @@ tp.record_check.setChecked(False)
 check("取消记录关闭文件", tp._log_file is None)
 QFileDialog.getSaveFileName = orig_save
 
+# ---------- 滚动回看:滚出屏幕顶部的行进入 history,渲染与滚动条可用 ----------
+def _scroll_ready():
+    return len(tp.screen.history.top) >= 40 and "SCROLL-BACK-059" in "".join(tp.screen.display)
+
+
+for i in range(60):
+    os.write(master2_fd, f"SCROLL-BACK-{i:03d}\n".encode())
+deadline = time.time() + 5
+while time.time() < deadline and not _scroll_ready():
+    app.processEvents(); time.sleep(0.02)
+check("终端滚动历史积累", len(tp.screen.history.top) >= 40)
+html = tp._screen_html()
+check("渲染包含最早的历史行", "SCROLL-BACK-000" in html)
+check("渲染仍含当前屏末行", "SCROLL-BACK-059" in html)
+tp.render_screen()  # 落地挂起的渲染定时器:下面断言查的是控件真实内容
+check("文档行数超过一屏(可滚)", tp.terminal.toPlainText().count("\n") >= 55)
+check("滚动条可上滚", tp.terminal.verticalScrollBar().maximum() > 0)
+tp.render_screen()  # 用户上滚时新行到达:锚定补偿不拽走视口(不崩溃即可)
+check("回看状态下重渲染不崩", True)
+
 tp.close_conn()
 check("终端页关闭连接", tp.ser is None and not tp.is_connected)
 tp.shutdown()
 
-# SSH 连接被拒 -> 弹错并自动关闭(模拟端点上无服务)
-orig_critical = QMessageBox.critical
+# SSH 连接被拒 -> 非模态报错并自动关闭(模拟端点上无服务)
+# (改造后连接类错误不再弹模态框:模态会阻塞主线程,卡死 AI 的 IPC 通道)
 ssh_errors = []
-QMessageBox.critical = staticmethod(lambda *a, **k: ssh_errors.append(a) or QMessageBox.StandardButton.Ok)
 tp2 = TerminalPage()
+tp2.status_message.connect(lambda m, ms: ssh_errors.append(m))
 tp2.conn_type_combo.setCurrentIndex(1)
 tp2.ssh_port_edit.setText("1")  # 127.0.0.1:1 快速拒绝
 tp2.open_ssh()
@@ -435,8 +463,8 @@ deadline = time.time() + 12
 while time.time() < deadline and tp2.ssh is not None:
     app.processEvents(); time.sleep(0.05)
 check("SSH 连接失败自动关闭", tp2.ssh is None and not tp2.is_connected)
-check("SSH 失败弹窗提示", len(ssh_errors) >= 1)
-QMessageBox.critical = orig_critical
+check("SSH 失败非模态提示(状态栏)", any("SSH" in m for m in ssh_errors))
+check("SSH 失败状态标签置错", "错误" in tp2.status_label.text())
 tp2.shutdown()
 # 清掉测试写入的 SSH 记忆,不污染真实配置
 for k in ("terminal/ssh_host", "terminal/ssh_port", "terminal/ssh_user"):
