@@ -313,6 +313,73 @@ check("被删页面连接已随 shutdown 断开", not term.is_connected)
 ipc.stop()
 check("停止后 gui_pages 为空", S.gui_client.gui_pages() == [])
 
+# ---------- 多实例:候选路径依次占用,关掉持有主路径的实例 MCP 仍能找到存活实例 ----------
+C = S.gui_client
+check("候选路径:环境变量显式指定时不扩展", C.socket_candidates() == [_sock])
+
+os.environ.pop("DEBUG_ASSISTANT_GUI_SOCK", None)  # 解除单路径限定,启用候选扩展
+base = os.path.join(tempfile.mkdtemp(prefix="dbgipc-multi-"), "gui.sock")
+C.SOCKET_PATH = base
+cand = C.socket_candidates()
+check("候选路径:主路径 + -2 后缀", cand[0] == base and cand[1] == base[:-len(".sock")] + "-2.sock")
+
+w1, w2 = FakeWindow(), FakeWindow()
+w2._entries = []  # 页面数区分两个实例:w1 有 2 页,w2 有 0 页
+g1 = GuiIpcServer(w1)  # 不传 path:按候选顺序自动选择
+g1.start()
+g2 = GuiIpcServer(w2)
+g2.start()
+check("第一实例绑主路径", g1.path == base)
+check("第二实例自动落 -2 候选路径", g2.path == base[:-len(".sock")] + "-2.sock")
+
+multi = {}
+
+
+def multi_client():
+    """多实例客户端断言(子线程;主线程泵事件让 marshaler 投递)"""
+    try:
+        multi["ping_g1"] = C.request("ping")
+        multi["pages_g1"] = len(C.request("pages").get("pages", []))
+    except Exception as e:  # noqa: BLE001
+        multi["err_g1"] = str(e)
+    g1.stop()  # 复现用户场景:关掉持有主路径的实例
+    try:
+        multi["ping_g2"] = C.request("ping")  # 应自动探测落到 -2 的存活实例
+        multi["pages_g2"] = len(C.request("pages").get("pages", []))
+    except Exception as e:  # noqa: BLE001
+        multi["err_g2"] = str(e)
+
+
+mt = threading.Thread(target=multi_client)
+mt.start()
+while mt.is_alive():
+    app.processEvents()
+    time.sleep(0.01)
+check("主路径实例 ping/pages 正常", multi.get("ping_g1", {}).get("pong") is True
+      and multi.get("pages_g1") == 2)
+check("关掉主路径实例后 MCP 仍可连(用户场景)", multi.get("ping_g2", {}).get("pong") is True
+      and multi.get("pages_g2") == 0)
+check("MCP 自动落到存活实例(w2)", "err_g1" not in multi and "err_g2" not in multi)
+
+# 陈旧残留接管:主路径留下"文件在但无监听"的死套接字,新实例应 unlink 并绑定成功
+g2.stop()
+import socket as _socket
+dead = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+dead.bind(base)
+dead.close()  # 文件残留但监听已关,即陈旧残留
+g3 = GuiIpcServer(w1)
+g3.start()
+check("陈旧套接字残留被新实例接管", g3.path == base)
+try:
+    alive_after = C.request("ping").get("pong") is True
+except Exception:  # noqa: BLE001
+    alive_after = False
+check("接管后正常服务", alive_after)
+g3.stop()
+
+os.environ["DEBUG_ASSISTANT_GUI_SOCK"] = _sock  # 还原环境
+C.SOCKET_PATH = _sock
+
 # 清理
 sr.close_port()
 term.close_conn()

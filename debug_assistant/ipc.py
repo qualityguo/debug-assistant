@@ -6,7 +6,8 @@
 - 接收数据通过每页的字节 Tap 缓冲按游标喂给 AI,人看到的界面不变;
 - MCP 已是纯 GUI 模式:GUI 未运行时 AI 的操作直接报错(入口会自动拉起 GUI)。
 
-协议:Unix 流式套接字 /tmp/dbg-assistant-gui-<uid>.sock,JSON 行请求/响应:
+协议:Unix 流式套接字,主路径 /tmp/dbg-assistant-gui-<uid>.sock,多实例按候选
+路径依次占用(主路径 / -2 / -3 …,见 gui_client.socket_candidates),JSON 行请求/响应:
   {"id":1,"method":"pages"}            → {"id":1,"ok":true,"result":{...}}
   {"method":"send","params":{...}}     → {"ok":false,"error":"..."}
 方法:pages / send / recv / screen / connect / new_page / close_page / log / ping
@@ -19,6 +20,8 @@ import threading
 import time
 
 from PyQt6.QtCore import QObject, QThread, Qt, pyqtSignal, pyqtSlot
+
+from .mcp.gui_client import gui_alive, socket_candidates
 
 SOCKET_PATH = (os.environ.get("DEBUG_ASSISTANT_GUI_SOCK")
                or f"/tmp/dbg-assistant-gui-{os.getuid()}.sock")
@@ -91,7 +94,8 @@ class GuiIpcServer:
 
     def __init__(self, window, path: str = None):
         self.window = window
-        self.path = path or SOCKET_PATH
+        self.path = path or SOCKET_PATH  # start() 成功后更新为实际绑定路径
+        self._candidates = [path] if path else socket_candidates()
         self._marshaler = _Marshaler()   # 必须在主线程创建
         self._sock: socket.socket | None = None
         self._accept_thread: threading.Thread | None = None
@@ -100,17 +104,45 @@ class GuiIpcServer:
     # ---------- 生命周期 ----------
 
     def start(self):
-        try:
-            os.unlink(self.path)
-        except OSError:
-            pass
-        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self._sock.bind(self.path)
-        os.chmod(self.path, 0o600)
-        self._sock.listen(4)
-        self._sock.settimeout(0.5)
-        self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True, name="gui-ipc")
-        self._accept_thread.start()
+        """绑定控制套接字并接受连接;多开时依次占用候选路径
+
+        候选路径上已有存活实例(可连)则跳过;陈旧残留(文件在但连不上)接管;
+        并发抢占导致 bind 失败同样换下一个。全部候选被占才抛 OSError
+        (main_window 兜底静默跳过 IPC)。
+        """
+        last_err = None
+        self._stop.clear()  # 支持停止后再次启动
+        for p in self._candidates:
+            if os.path.exists(p):
+                try:
+                    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    probe.settimeout(0.3)
+                    probe.connect(p)
+                    probe.close()
+                    continue  # 活实例占用:试下一个候选
+                except OSError:
+                    pass
+                try:
+                    os.unlink(p)  # 陈旧残留:接管该路径
+                except OSError:
+                    pass
+            try:
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.bind(p)
+            except OSError as e:
+                last_err = e
+                sock.close()
+                continue
+            self._sock = sock
+            self.path = p
+            os.chmod(self.path, 0o600)
+            self._sock.listen(4)
+            self._sock.settimeout(0.5)
+            self._accept_thread = threading.Thread(target=self._accept_loop, daemon=True, name="gui-ipc")
+            self._accept_thread.start()
+            return
+        raise OSError(f"控制套接字候选路径全部被占用: {', '.join(self._candidates)}"
+                      f"(最后错误: {last_err})")
 
     def stop(self):
         self._stop.set()
@@ -120,10 +152,10 @@ class GuiIpcServer:
             except OSError:
                 pass
             self._sock = None
-        try:
-            os.unlink(self.path)
-        except OSError:
-            pass
+            try:
+                os.unlink(self.path)  # 只清理自己绑定的路径,不动其他实例的
+            except OSError:
+                pass
 
     def _accept_loop(self):
         while not self._stop.is_set():
@@ -461,13 +493,5 @@ class GuiIpcServer:
 
 
 def gui_socket_available(path: str = None) -> bool:
-    """GUI 是否在运行(套接字可连)"""
-    p = path or SOCKET_PATH
-    try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(1.0)
-        s.connect(p)
-        s.close()
-        return True
-    except OSError:
-        return False
+    """GUI 是否在运行(套接字可连;不指定路径时任一存活实例即可)"""
+    return gui_alive(path)

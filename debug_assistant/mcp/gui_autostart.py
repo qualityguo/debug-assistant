@@ -87,7 +87,7 @@ def _watch_spawn(proc: subprocess.Popen) -> None:
     """后台线程:等 GUI 套接字就绪并记录结果,不阻塞 MCP 握手;结束必释放锁"""
     deadline = time.time() + READY_TIMEOUT
     while time.time() < deadline:
-        if gui_client.gui_alive():
+        if gui_client.find_live_socket():
             _log(f"GUI 已就绪 (pid {proc.pid})")
             break
         if proc.poll() is not None:
@@ -104,8 +104,8 @@ def maybe_autostart_gui() -> None:
     try:
         if not _enabled():
             return
-        if gui_client.gui_alive():
-            return  # GUI 已在跑(含另一 MCP 实例刚拉起的情况)
+        if gui_client.find_live_socket():
+            return  # GUI 已在跑(任一实例存活即算,含另一 MCP 实例刚拉起的情况)
         if not _display_ok():
             _log("无 DISPLAY/WAYLAND_DISPLAY,跳过 GUI 自动拉起")
             return

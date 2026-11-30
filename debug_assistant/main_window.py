@@ -54,7 +54,8 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._restore_tabs()
 
-        # AI 远程操作服务(人机共享屏幕):套接字被占(多开)时静默跳过
+        # AI 远程操作服务(人机共享屏幕):多开时依次占用候选路径,
+        # 全部被占(极端并发)才静默跳过
         from .ipc import GuiIpcServer
         self._ipc = GuiIpcServer(self)
         try:
