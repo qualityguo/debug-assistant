@@ -103,8 +103,15 @@ class PortCombo(QComboBox):
         if self._refresh:
             self._refresh()
         view = self.view()
+        win = self.window()
         if self._popup_width:
-            view.setFixedWidth(self._popup_width)  # 按钮窄,列表宽
+            # 宽度与所在页面同宽:从弹层左缘(下拉框处)铺到页面右缘(减 12px 页边距),
+            # 长设备描述完整可见,与高度封顶为窗口高度相呼应;popup_width 仅作无窗口时的回退
+            if win is not None:
+                left = self.mapTo(win, QPoint(0, 0)).x()
+                view.setFixedWidth(max(self._popup_width, win.width() - left - 12))
+            else:
+                view.setFixedWidth(self._popup_width)
         view.setMinimumHeight(0)  # 解除上次弹出的高度限制,让本项按当前内容自然撑高
         view.setMaximumHeight(0xFFFFFF)
         super().showPopup()
