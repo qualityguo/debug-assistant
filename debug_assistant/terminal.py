@@ -572,6 +572,12 @@ class TerminalPage(QWidget):
     # ---------- 连接开关 ----------
 
     def current_device(self):
+        if self.conn_type_combo.currentIndex() == 1:  # SSH:返回 ssh:// 目标,
+            # 不再回落到串口下拉的残留值(此前 SSH 连接后 target 仍显示 /dev/xxx)
+            host = self.ssh_host_edit.text().strip() or "127.0.0.1"
+            user = self.ssh_user_edit.text().strip()
+            port = self.ssh_port_edit.text().strip() or "22"
+            return f"ssh://{user}@{host}:{port}" if user else f"ssh://{host}:{port}"
         data = self.port_combo.currentData()
         if data:
             return data

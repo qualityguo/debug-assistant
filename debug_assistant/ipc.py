@@ -241,16 +241,20 @@ class GuiIpcServer:
     def _page_info(self, page) -> dict:
         key = getattr(page, "plugin_key", "?")
         info = {"id": "", "title": "", "plugin": key, "connected": False,
-                "target": "", "charset": "utf-8", "supported": []}
+                "conn_type": "", "target": "", "charset": "utf-8", "supported": []}
         conn_attr = getattr(page, "is_connected", None)
         if conn_attr is not None:  # 页面上是 property
             info["connected"] = bool(conn_attr() if callable(conn_attr) else conn_attr)
         info["target"] = page.current_device() if hasattr(page, "current_device") else ""
         if hasattr(page, "do_send"):  # 收发页
             info.update(charset=getattr(page, "rx_encoding", "utf-8"),
+                        conn_type="serial" if page._is_serial_mode() else page._net_mode(),
                         supported=["send", "recv", "screen"])
         elif hasattr(page, "send_bytes"):  # 终端页
-            info.update(charset="utf-8", supported=["send", "recv", "screen"])
+            combo = getattr(page, "conn_type_combo", None)
+            info.update(charset="utf-8",
+                        conn_type="ssh" if combo is not None and combo.currentIndex() == 1 else "serial",
+                        supported=["send", "recv", "screen"])
         return info
 
     # ---- 发送(主线程,走页面原有发送路径 → 界面可见) ----
@@ -269,7 +273,10 @@ class GuiIpcServer:
                     raise ValueError("终端页未连接")
                 data = parse_hex_text(hex_) if hex_ is not None else text.encode("utf-8")
                 if append_newline:
-                    data += b"\r\n"
+                    # 键盘 Enter 语义:只发 \r(人手按键同款)。不能发 \r\n——SSH pty 的
+                    # icrnl 会把 \r 转成 \n,\r\n 即两个换行,残留的那个会被下一次交互式
+                    # read -rs/sudo 密码提示立刻吃掉(空密码),报错还指向别处,极难排查
+                    data += b"\r"
                 page.send_bytes(data)
                 return {"sent": len(data), "note": "字节已按键盘输入写入连接"}
             if hasattr(page, "do_send"):  # 收发页:填发送框再点发送,输入框与 TX 日志都可见

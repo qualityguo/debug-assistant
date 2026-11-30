@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""调试助手 MCP 服务:纯 GUI 模式,12 个工具,stdio transport
+"""调试助手 MCP 服务:纯 GUI 模式,13 个工具,stdio transport
 
 所有操作都路由到调试助手界面(gui: 页面),人和 AI 共享同一份屏幕,不存在无头连接:
 - send 把内容填进界面发送框(收发页)或等同键盘输入(终端页),界面上看得见;
 - recv/wait_for 只消费页面字节 Tap 游标之后的新数据,历史输出绝不重复匹配;
-- GUI 未运行时工具直接报错(服务入口会自动把 GUI 拉起来,稍等重试即可)。
+- GUI 未运行时工具直接报错:服务入口会自动拉起,运行期 watchdog 见掉线自动重拉,
+  也可用 gui_restart 手动拉起,稍候重试即可。
 """
 
 import functools
@@ -232,8 +233,30 @@ def gui_close_page(page: str) -> dict:
 
 @mcp.tool()
 @tool_errors
+def gui_restart() -> dict:
+    """拉起/重启调试助手 GUI(GUI 掉线、自动重拉已放弃时的手动手段)。
+
+    GUI 已在跑则直接返回现状不重复拉起;否则后台拉起并等套接字就绪(至多 10s)。
+    拉起过程细节见返回的 log 路径(gui-autostart.log)。"""
+    from . import gui_autostart as GA
+    if gui_client.find_live_socket():
+        return {"gui": True, "note": "GUI 已在运行,无需重启"}
+    GA.reset_watchdog()  # 手动介入:恢复自动自愈
+    GA.maybe_autostart_gui()
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if gui_client.find_live_socket():
+            return {"gui": True, "log": str(GA._log_path())}
+        time.sleep(0.5)
+    return {"gui": False, "log": str(GA._log_path()),
+            "note": "10s 内未见 GUI 套接字,详情查看 log;无显示环境(SSH 远程)无法拉起"}
+
+
+@mcp.tool()
+@tool_errors
 def transport_status(conn_id: str) -> dict:
-    """查看界面页面状态:插件类型、连接状态、目标设备、字符集、支持的操作"""
+    """查看界面页面状态:插件类型、连接类型(conn_type: serial/ssh/tcp-*/udp)、
+    连接状态、目标设备(target,终端页 SSH 模式为 ssh://user@host:port)、字符集、支持的操作"""
     page = _page(conn_id)
     pages = _gui_request("pages", {}).get("pages", [])
     for p in pages:
@@ -252,7 +275,9 @@ def send(conn_id: str, text: str | None = None, hex: str | None = None,
     终端页等同键盘逐字输入。
 
     text 支持 \\r\\n\\t\\x41 转义(与界面发送框一致);hex 接受 'AA BB'/'0xAA' 格式,
-    发送控制字符(如 Ctrl+C)用 hex='03'。append_newline=True 时末尾补 \\r\\n。"""
+    发送控制字符(如 Ctrl+C)用 hex='03'。append_newline=True 时末尾补一个回车:
+    终端页发 \\r(等同按一次 Enter,pty 行 discipline 转成单个换行;不会产生多余空行,
+    交互式密码/read 提示场景安全),收发页仍补 \\r\\n(串口协议惯例)。"""
     return _gui_request("send", {
         "page": _page(conn_id), "text": text, "hex": hex, "append_newline": append_newline,
     })
@@ -382,7 +407,9 @@ def send_and_wait(conn_id: str, pattern: str | None = None, text: str | None = N
       完整输出(frame=true),pattern 可省略,天然免疫回显/残留误匹配;
     - 无集成(串口板子等)自动回退:pattern 匹配,或 idle 输出停稳判据
       (pattern 省略时输出停稳 idle 秒即认为结束,适合输出长度未知的命令)
-    - 命令本身要发 \\\\n 时,传 append_newline=False 并把 \\n 写进 text"""
+    - 命令本身要发 \\\\n 时,传 append_newline=False 并把 \\n 写进 text
+    - append_newline=True(默认)在末尾补一个回车:终端页发 \\r 等同按一次 Enter
+      (不会像 \\r\\n 那样经 pty icrnl 变成两个换行),收发页补 \\r\\n"""
     page = _page(conn_id)
     # 发送前排空残留字节并把其中帧 uuid 记入记忆:否则上一条被 pattern 提前返回、
     # 帧还开着的命令,其残留起始标记会被本轮误认领,拿到的是旧命令的输出
@@ -442,8 +469,9 @@ def log_export(conn_id: str, path: str) -> dict:
 # ---------- 入口 ----------
 
 def main():
-    from .gui_autostart import maybe_autostart_gui
+    from .gui_autostart import maybe_autostart_gui, start_watchdog
     maybe_autostart_gui()  # OpenCode 启动时顺带把 GUI 拉起来(已在跑/被关闭/无显示则跳过)
+    start_watchdog()       # 运行期自愈:GUI 掉线自动重拉(连续失败放弃,gui_restart 可复位)
     mcp.run(transport="stdio")
 
 

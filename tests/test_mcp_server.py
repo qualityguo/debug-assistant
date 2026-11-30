@@ -37,11 +37,11 @@ def text_of(result) -> dict:
 
 async def main():
     async with Client(mcp) as c:
-        # 工具注册:12 个纯 GUI 工具,ssh_exec 等无头工具已移除
+        # 工具注册:13 个纯 GUI 工具,ssh_exec 等无头工具已移除
         tools = {t.name: t for t in (await c.list_tools()).tools}
         expected = {"transport_list", "transport_open", "transport_close", "transport_status",
                     "send", "recv", "wait_for", "send_and_wait", "screen", "log_export",
-                    "gui_new_page", "gui_close_page"}
+                    "gui_new_page", "gui_close_page", "gui_restart"}
         check(f"注册 {len(tools)} 个纯 GUI 工具齐全", set(tools) == expected)
         check("ssh_exec 无头工具已移除", "ssh_exec" not in tools)
         check("send 有 hex 参数", "hex" in tools["send"].input_schema.get("properties", {}))

@@ -7,6 +7,8 @@
 - 无 DISPLAY/WAYLAND_DISPLAY(SSH 远程等无显示环境)→ 跳过
 - 子进程 start_new_session 脱离会话组(MCP 进程退出 GUI 不跟着死),
   stdout/stderr 重定向进日志文件,绝不污染 MCP 的 stdio 协议通道
+- 运行期 watchdog(start_watchdog):见过 GUI 在跑后若掉线,自动重拉;
+  连续失败 WATCHDOG_MAX_FAILURES 次放弃,gui_restart 可手动复位
 
 控制开关(环境变量,配在 opencode.jsonc 的 mcp.environment 里):
 - DBGMCP_AUTOSTART_GUI=0   关闭自动拉起(默认开启)
@@ -85,9 +87,11 @@ def _release_lock() -> None:
 
 def _watch_spawn(proc: subprocess.Popen) -> None:
     """后台线程:等 GUI 套接字就绪并记录结果,不阻塞 MCP 握手;结束必释放锁"""
+    global _seen_live
     deadline = time.time() + READY_TIMEOUT
     while time.time() < deadline:
         if gui_client.find_live_socket():
+            _seen_live = True
             _log(f"GUI 已就绪 (pid {proc.pid})")
             break
         if proc.poll() is not None:
@@ -97,6 +101,62 @@ def _watch_spawn(proc: subprocess.Popen) -> None:
     else:
         _log(f"{READY_TIMEOUT:.0f}s 内未见 GUI 套接字,停止等待(进程可能仍在启动)")
     _release_lock()
+    threading.Thread(target=proc.wait, daemon=True,
+                     name="gui-reap").start()  # 阻塞回收:GUI 何时退出都不留僵尸
+
+
+# ---------- 运行期 watchdog:GUI 掉线自动重拉 ----------
+
+WATCHDOG_INTERVAL = 5.0   # 轮询周期(秒)
+WATCHDOG_MAX_FAILURES = 3  # 连续重拉失败上限,超过即放弃(等 gui_restart 手动复位)
+_seen_live = False        # 是否见过 GUI 在跑(见过才值得掉线重拉)
+_gave_up = False          # 连续失败放弃标志
+_watchdog_thread: threading.Thread | None = None
+
+
+def start_watchdog() -> None:
+    """幂等启动掉线自愈线程;任何异常只记日志,绝不影响 MCP 服务"""
+    global _watchdog_thread
+    if _watchdog_thread is not None and _watchdog_thread.is_alive():
+        return
+    _watchdog_thread = threading.Thread(target=_watchdog_loop, daemon=True, name="gui-watchdog")
+    _watchdog_thread.start()
+
+
+def reset_watchdog() -> None:
+    """复位放弃标志(供 gui_restart 手动拉起后恢复自动自愈)"""
+    global _gave_up
+    _gave_up = False
+
+
+def _watchdog_loop() -> None:
+    global _seen_live, _gave_up
+    try:
+        while True:
+            time.sleep(WATCHDOG_INTERVAL)
+            if gui_client.find_live_socket():
+                _seen_live = True
+                _gave_up = False
+                continue
+            if not _seen_live or _gave_up:
+                continue  # 从未有 GUI 在跑(交给启动时的一次性拉起)/ 已放弃
+            _log("GUI 已掉线,自动重拉")
+            _gave_up = not _respawn_once()
+    except Exception as e:  # watchdog 自身绝不能把 MCP 拖死
+        _log(f"watchdog 异常退出: {e!r}")
+
+
+def _respawn_once() -> bool:
+    """重拉一次并等套接字回归;返回是否成功"""
+    maybe_autostart_gui()
+    deadline = time.time() + READY_TIMEOUT
+    while time.time() < deadline:
+        if gui_client.find_live_socket():
+            _log("GUI 重拉成功")
+            return True
+        time.sleep(0.5)
+    _log(f"重拉后 {READY_TIMEOUT:.0f}s 内未见套接字")
+    return False
 
 
 def maybe_autostart_gui() -> None:

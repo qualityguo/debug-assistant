@@ -34,7 +34,7 @@ debug-assistant/
 │   ├── hex_utils.py           # 十六进制解析/显示工具
 │   └── mcp/                   # MCP 服务(无 Qt,AI agent 用,纯 GUI 模式)
 │       ├── __main__.py        # python -m debug_assistant.mcp 入口
-│       ├── server.py          # 10 个 MCP 工具(stdio transport),全部路由到 gui: 页面
+│       ├── server.py          # 13 个 MCP 工具(stdio transport),全部路由到 gui: 页面
 │       ├── gui_client.py      # GUI 控制套接字客户端(gui: 页面路由)
 │       ├── gui_autostart.py   # MCP 启动时自动拉起 GUI(OpenCode 启动即带界面)
 │       └── board_info.py      # board_info.json 解析与凭据回退
@@ -77,13 +77,16 @@ GUI 测试含 hex 解析单元 + 伪终端(pty)真实收发链路 + 多实例标
 人和 AI 共享同一份屏幕,不存在任何无头连接(GUI 未运行时操作直接报错,入口会自动把 GUI 拉起来)。
 核心是**游标语义**——`recv`/`wait_for` 只消费新数据,历史输出绝不重复匹配。
 
-### 工具一览(10 个)
+### 工具一览(13 个)
 
 | 工具 | 用途 |
 |---|---|
 | `transport_list` | 枚举界面页面(gui_pages)、串口设备、board_info.json 板子 |
 | `transport_open` | 打开/切换界面页面的连接(等同按"打开连接"按钮),`kind` 仅支持 `'gui'` |
-| `transport_close` / `transport_status` | 断开页面连接(等同按关闭按钮)/ 页面状态 |
+| `transport_close` / `transport_status` | 断开页面连接(等同按关闭按钮)/ 页面状态(含 conn_type 连接类型与 target) |
+| `gui_new_page` | 新建标签页(等同人点加号选插件) |
+| `gui_close_page` | 删除标签页(等同人点 ×,其余页面 gui: 序号前移) |
+| `gui_restart` | 手动拉起/重启 GUI(掉线自愈被放弃后的兜底手段) |
 | `send` | 发文本(支持 `\r\n\t\x41` 转义)或 HEX(`hex='03'` 即 Ctrl+C),界面发送框/终端键盘可见 |
 | `recv` | 读页面新数据(文本 + HEX 双视图) |
 | `wait_for` / `send_and_wait` | 等模式 / 发命令等执行完(支持 idle 停稳模式) |
@@ -114,6 +117,8 @@ OpenCode 启动时会拉起上面的 MCP 服务进程;`server.main()` 入口处�
 
 护栏:GUI 已在跑不重复拉起;无显示环境(SSH 远程)自动跳过;锁文件防多客户端并发,
 陈旧锁自动接管;子进程脱离会话组,输出重定向进日志,绝不污染 MCP 的 stdio 通道。
+运行期 watchdog 持续巡检:GUI 掉线自动重拉(连续 3 次失败放弃,`gui_restart` 可手动重试),
+GUI 进程退出即被回收不留僵尸。
 拉起结果记录在 `<日志目录>/gui-autostart.log`(默认 `/tmp/dbg-mcp/`)。
 
 控制开关(配在 mcp 的 `environment` 里):

@@ -49,7 +49,10 @@ def request(method: str, params: dict | None = None, timeout: float = 6.0,
     """
     p = path or find_live_socket()
     if p is None:
-        raise GuiUnavailable(f"调试助手 GUI 未运行(按候选顺序探测均不可连,主路径 {SOCKET_PATH})")
+        raise GuiUnavailable(
+            f"调试助手 GUI 未运行(候选套接字均不可连,主路径 {SOCKET_PATH})。"
+            "MCP 会自动重拉 GUI,请稍候重试;也可调用 gui_restart 工具,或手动运行"
+            " python -m debug_assistant(拉起日志见 DBGMCP_LOG_DIR 或 /tmp/dbg-mcp 下的 gui-autostart.log)")
     try:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(timeout)

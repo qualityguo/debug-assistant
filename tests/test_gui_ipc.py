@@ -380,6 +380,58 @@ g3.stop()
 os.environ["DEBUG_ASSISTANT_GUI_SOCK"] = _sock  # 还原环境
 C.SOCKET_PATH = _sock
 
+# ---------- P0 回归:终端页 append_newline 只发 \r + conn_type 状态字段 ----------
+# 主测试里原终端页已被 gui_close_page 删除,new_page 新建的终端页(gui:1)尚未连接
+ipc.start()  # 重启控制服务(start 已支持停止后再启动)
+master_nl, slave_nl = make_pty()
+new_term = ipc.window.ipc_entries()[1][0]
+idx = new_term.port_combo.count()
+new_term.port_combo.addItem(slave_nl, slave_nl)
+new_term.port_combo.setCurrentIndex(idx)
+new_term.open_port()
+
+nl = {}
+
+
+def nl_client():
+    try:
+        nl["r"] = C.request("send", {"page": "gui:1", "text": "pw-input",
+                                     "append_newline": True}, timeout=4)
+    except Exception as e:  # noqa: BLE001
+        nl["err"] = str(e)
+
+
+nt = threading.Thread(target=nl_client)
+nt.start()
+while nt.is_alive():
+    app.processEvents()
+    time.sleep(0.01)
+got = b""
+deadline = time.time() + 3
+while time.time() < deadline and b"pw-input" not in got:
+    try:
+        got += os.read(master_nl, 4096)
+    except BlockingIOError:
+        time.sleep(0.02)
+check("终端页 append_newline 实发 内容+\\r(键盘 Enter 语义)",
+      nl.get("r", {}).get("sent") == len("pw-input") + 1
+      and got.endswith(b"pw-input\r") and b"\n" not in got)
+
+check("收发页 conn_type=serial", ipc._page_info(sr)["conn_type"] == "serial")
+check("终端页 conn_type=serial(未切 SSH)", ipc._page_info(new_term)["conn_type"] == "serial")
+new_term.conn_type_combo.setCurrentIndex(1)
+_u = new_term.ssh_user_edit.text().strip()
+_h = new_term.ssh_host_edit.text().strip() or "127.0.0.1"
+_p = new_term.ssh_port_edit.text().strip() or "22"
+check("终端页 SSH 模式 target 为 ssh://user@host:port",
+      str(new_term.current_device()) == (f"ssh://{_u}@{_h}:{_p}" if _u else f"ssh://{_h}:{_p}")
+      and ipc._page_info(new_term)["conn_type"] == "ssh")
+new_term.conn_type_combo.setCurrentIndex(0)  # 还原串口模式
+
+ipc.stop()
+new_term.close_conn()
+os.close(master_nl)
+
 # 清理
 sr.close_port()
 term.close_conn()

@@ -107,6 +107,9 @@ class FakeProc:
     def poll(self):
         return self.returncode
 
+    def wait(self):  # _watch_spawn 结束后起线程阻塞回收,替身给个空实现
+        return 0
+
 proc = FakeProc()
 t = G.threading.Thread(target=G._watch_spawn, args=(proc,), daemon=True)
 t.start()
@@ -126,6 +129,17 @@ check("进程直接退出被记录", "GUI 进程退出, code=3" in open(G._log_p
 
 # ---------- 收尾 ----------
 check("锁文件已清理", not os.path.exists(G.LOCK_PATH))
+
+# ---------- 5. watchdog:幂等启动 + 复位(轻量,不做长时序测试) ----------
+G.start_watchdog()
+t1 = G._watchdog_thread
+G.start_watchdog()
+check("start_watchdog 幂等(两次调用单线程)",
+      G._watchdog_thread is t1 and t1.is_alive() and t1.daemon)
+G._gave_up = True  # 模拟连续失败放弃后的状态
+G.reset_watchdog()
+check("reset_watchdog 复位放弃标志", G._gave_up is False)
+
 print()
 if failures:
     print(f"共 {len(failures)} 项失败: {failures}")
