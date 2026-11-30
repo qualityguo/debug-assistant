@@ -102,9 +102,19 @@ class PortCombo(QComboBox):
     def showPopup(self):
         if self._refresh:
             self._refresh()
+        view = self.view()
         if self._popup_width:
-            self.view().setFixedWidth(self._popup_width)  # 按钮窄,列表宽
+            view.setFixedWidth(self._popup_width)  # 按钮窄,列表宽
+        view.setMinimumHeight(0)  # 解除上次弹出的高度限制,让本项按当前内容自然撑高
+        view.setMaximumHeight(0xFFFFFF)
         super().showPopup()
+        # 展开后把弹出高度封顶为所在窗口高度:设备很多时不再铺满整块屏幕;
+        # 设备少时 view 高度即内容自然高度,不变。容器默认按内容撑到屏幕高,
+        # 需随后 adjustSize 跟随视图收缩(此时 view.height() 已是内容撑出的自然高)。
+        win = self.window()
+        cap = max(120, (win.height() - 80) if win is not None else 400)
+        view.setFixedHeight(min(view.height(), cap))
+        view.parentWidget().adjustSize()
 
 
 class SendReceivePage(QWidget):
