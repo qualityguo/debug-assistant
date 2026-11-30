@@ -39,16 +39,13 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from . import theme
 from .send_receive import (
     BAUD_RATES,
-    BTN_DANGER_STYLE,
     DATA_BITS,
     FLOW_CONTROL,
     PARITY,
-    STATUS_CLOSED_STYLE,
-    STATUS_OPEN_STYLE,
     STOP_BITS,
-    STYLE,
     PortCombo,
     _make_check_png,
     report_page_error,
@@ -201,7 +198,8 @@ class TerminalView(QTextEdit):
         self.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.setStyleSheet(
             "QTextEdit#terminal_view {background:#000000; color:#e5e5e5;"
-            "border:1px solid #d5dae2; border-radius:6px; padding:4px;}")
+            f"border:1px solid {theme.colors()['input_border']};"
+            "border-radius:6px; padding:4px;}")
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
@@ -392,7 +390,7 @@ class TerminalPage(QWidget):
     # ---------- UI ----------
 
     def _build_ui(self):
-        self.setStyleSheet(STYLE.replace("__CHECK_URL__", _make_check_png()))
+        self.setStyleSheet(theme.page_qss(_make_check_png()))
         body = QHBoxLayout(self)
         body.setContentsMargins(12, 2, 12, 12)  # 顶部紧贴标签栏,故上边距小于其余三边
         body.setSpacing(12)
@@ -523,7 +521,7 @@ class TerminalPage(QWidget):
         self.open_btn.clicked.connect(self.toggle_conn)
 
         self.status_label = QLabel("● 已关闭")
-        self.status_label.setStyleSheet(STATUS_CLOSED_STYLE)
+        self.status_label.setStyleSheet(theme.pill(False))
 
         grid.addWidget(QLabel("连接"), 0, 0)
         grid.addWidget(self.conn_type_combo, 0, 1)
@@ -694,12 +692,12 @@ class TerminalPage(QWidget):
             w.setEnabled(not opened)
         if opened and connecting:
             self.status_label.setText("● 连接中…")
-            self.status_label.setStyleSheet(STATUS_CLOSED_STYLE)
+            self.status_label.setStyleSheet(theme.pill(False))
         else:
             self.status_label.setText("● 已打开" if opened else "● 已关闭")
-            self.status_label.setStyleSheet(STATUS_OPEN_STYLE if opened else STATUS_CLOSED_STYLE)
+            self.status_label.setStyleSheet(theme.pill(opened))
         self.open_btn.setText("关闭" if opened else "打开")
-        self.open_btn.setStyleSheet(BTN_DANGER_STYLE if opened else "")
+        self.open_btn.setStyleSheet(theme.DANGER_BTN if opened else "")
 
     def refresh_ports(self):
         """重新扫描串口设备;保留当前选中,数量变化时才提示"""
@@ -829,7 +827,8 @@ class TerminalPage(QWidget):
         """把 pyte 屏幕缓冲转成带颜色的 HTML;空白符用 &nbsp; 保证等宽对齐。
         文档 = history.top(滚出屏幕的历史行,同样带样式) + 当前屏,行序自顶向下"""
         if not self._ever_data:
-            return ('<span style="color:#6e7780;">未连接 —— 在左侧选择「串口 / SSH」并点击「打开」。<br>'
+            return (f'<span style="color:{theme.colors()["hint"]};">'
+                    '未连接 —— 在左侧选择「串口 / SSH」并点击「打开」。<br>'
                     '连接后直接在黑框内键入:Enter 发送,Ctrl+C 中断,Ctrl+V 粘贴。</span>')
         scr = self.screen
         cur = scr.cursor

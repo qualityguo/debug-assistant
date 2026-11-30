@@ -32,6 +32,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from . import theme
 from .hex_utils import checksum_bytes, parse_escapes, parse_hex_text, to_hex_display
 from .net import NetManager, local_addresses
 from .worker import SerialWorker
@@ -52,171 +53,9 @@ FLOW_CONTROL = [("无", False, False), ("硬件 RTS/CTS", True, False), ("软件
 MAX_TEXT_LEN = 2_000_000  # 接收区字符上限,防止长时间运行内存膨胀
 RX_BURST_MS = 50  # 接收分包合并窗口:字节流空闲该时长才认定一帧结束(串口/网络按到达时刻分片,需聚帧)
 
-# 状态药丸 / 串口开关按钮的视觉状态(纯外观,不影响逻辑)
-STATUS_CLOSED_STYLE = ("color:#8a93a3; background:#f1f3f7; "
-                       "border-radius:10px; padding:2px 10px; font-weight:bold;")
-STATUS_OPEN_STYLE = ("color:#0f8a3d; background:#e6f6ec; "
-                     "border-radius:10px; padding:2px 10px; font-weight:bold;")
-BTN_DANGER_STYLE = ("QPushButton#primary { background:#e5484d; }"
-                    "QPushButton#primary:hover { background:#d63b40; color:#ffffff; }"
-                    "QPushButton#primary:pressed { background:#c23438; color:#ffffff; }")
-
-# 参考 Tabby 风格:白色圆角卡片 + 蓝色主按钮,设置集中在左侧栏(窗口底色由标签壳提供)
-STYLE = """
-/* ---------- 全局 ---------- */
-QLabel { color: #333333; }
-
-/* ---------- 卡片 ---------- */
-QGroupBox, QFrame#card {
-    background: #ffffff;
-    border: 1px solid #e6eaf0;
-    border-radius: 10px;
-}
-QGroupBox {
-    margin-top: 2px;
-    padding: 20px 0px 4px 0px;  /* 顶部留白加大:组标题与首行控件(ASCII 等)拉开间距 */
-}
-QGroupBox::title {
-    subcontrol-origin: border;
-    subcontrol-position: top left;
-    left: 12px;
-    top: 4px;
-    color: #98a2b3;
-    font-weight: 600;
-}
-QScrollArea { background: transparent; border: none; }
-QSplitter::handle { background: transparent; }
-QSplitter::handle:hover { background: #dfe6f0; border-radius: 3px; }
-
-/* ---------- 输入控件 ---------- */
-QPlainTextEdit, QSpinBox {
-    background: #ffffff;
-    border: 1px solid #d5dae2;
-    border-radius: 6px;
-    padding: 3px 6px;
-    selection-background-color: #bcd7fb;
-    selection-color: #1a3c74;
-}
-QPlainTextEdit:focus, QSpinBox:focus, QComboBox:focus { border: 1px solid #1a73e8; }
-/* 下拉框必须完整指定外观:只写 background/padding 时,部分平台主题下
-   选中项会以白色文字画在白色高亮条上,看起来"选中项变空白" */
-QComboBox {
-    background: #ffffff;
-    color: #333333;
-    border: 1px solid #d5dae2;
-    border-radius: 6px;
-    padding: 2px 24px 2px 6px;
-}
-QComboBox::drop-down {
-    subcontrol-origin: padding;
-    subcontrol-position: top right;
-    width: 20px;
-    border: none;
-    background: transparent;
-}
-QComboBox::down-arrow {
-    image: none;
-    width: 0px;
-    height: 0px;
-    border-left: 4px solid transparent;
-    border-right: 4px solid transparent;
-    border-top: 5px solid #8a93a3;
-    margin-right: 7px;
-}
-QComboBox QAbstractItemView {
-    background: #ffffff;
-    color: #333333;
-    border: 1px solid #d5dae2;
-    border-radius: 4px;
-    selection-background-color: #1a73e8;
-    selection-color: #ffffff;
-    outline: none;
-}
-
-/* ---------- 复选框 ---------- */
-QCheckBox { color: #333333; spacing: 4px; }
-QCheckBox::indicator {
-    width: 16px;
-    height: 16px;
-    border: 1px solid #c6cedb;
-    background: #ffffff;
-}
-QCheckBox::indicator:hover { border-color: #1a73e8; }
-/* 复选框:方形,选中铺满绿色并显示白色对钩(对钩为运行时生成的 PNG) */
-QCheckBox::indicator:checked {
-    background: #34a853;
-    border-color: #34a853;
-    image: url("__CHECK_URL__");
-}
-QCheckBox::indicator:disabled { background: #eef1f6; border-color: #d5dae2; }
-QRadioButton { color: #333333; spacing: 4px; }
-QRadioButton::indicator {
-    width: 16px;
-    height: 16px;
-    border: 1px solid #c6cedb;
-    border-radius: 8px;
-    background: #ffffff;
-}
-QRadioButton::indicator:hover { border-color: #1a73e8; }
-QRadioButton::indicator:checked {
-    border: 1px solid #1a73e8;
-    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5, fx:0.5, fy:0.5,
-                stop:0 #1a73e8, stop:0.5 #1a73e8, stop:0.6 #ffffff, stop:1 #ffffff);
-}
-QRadioButton::indicator:disabled { background: #eef1f6; border-color: #d5dae2; }
-
-/* ---------- 按钮 ---------- */
-QPushButton {
-    background: #ffffff;
-    border: 1px solid #d5dae2;
-    border-radius: 6px;
-    padding: 5px 12px;
-    color: #333333;
-}
-QPushButton:hover { border-color: #1a73e8; color: #1a73e8; background: #f5f9ff; }
-QPushButton:pressed { background: #eaf2fe; }
-QPushButton#primary {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                stop:0 #2e80f2, stop:1 #1a6ae0);
-    color: #ffffff;
-    border: none;
-    border-radius: 8px;
-    padding: 9px;
-    font-size: 15px;
-    font-weight: bold;
-}
-QPushButton#primary:hover { background: #1a6ae0; color: #ffffff; }
-QPushButton#primary:pressed { background: #1557b0; color: #ffffff; }
-QPushButton#primary:disabled { background: #a9c8f5; color: #eef4ff; }
-
-/* ---------- 计数标签 ---------- */
-QLabel#pane_title { color: #5b6472; font-size: 12px; font-weight: 600; }
-QLabel#counter {
-    color: #5a6472;
-    background: #f2f4f8;
-    border-radius: 4px;
-    padding: 1px 6px;
-    font-size: 11px;
-    font-family: "DejaVu Sans Mono", "Courier New", monospace;
-}
-QPushButton#small_btn {
-    font-size: 11px;
-    padding: 1px 8px;
-    min-height: 16px;
-}
-
-/* ---------- 滚动条 ---------- */
-QScrollBar:vertical { background: transparent; width: 8px; margin: 2px 3px; }
-QScrollBar::handle:vertical { background: #ccd4e0; border-radius: 3px; min-height: 40px; }
-QScrollBar::handle:vertical:hover { background: #a8b3c5; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-QScrollBar:horizontal { background: transparent; height: 8px; margin: 3px 2px; }
-QScrollBar::handle:horizontal { background: #ccd4e0; border-radius: 3px; min-width: 40px; }
-QScrollBar::handle:horizontal:hover { background: #a8b3c5; }
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
-QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
-"""
+# 状态药丸 / 开关按钮的视觉状态与页面公共样式统一由 theme 生成
+# (theme.pill / theme.pill_error / theme.DANGER_BTN / theme.page_qss),
+# 浅色取值与历史版本一致,暗色系统下自动整体切换暗色配色。
 
 
 def _make_check_png() -> str:
@@ -249,7 +88,7 @@ def report_page_error(page, where: str, msg: str):
     label = getattr(page, "status_label", None)
     if label is not None:
         label.setText("● 错误")
-        label.setStyleSheet(STATUS_CLOSED_STYLE)
+        label.setStyleSheet(theme.pill_error())
 
 
 class PortCombo(QComboBox):
@@ -326,7 +165,7 @@ class SendReceivePage(QWidget):
     # ---------- UI ----------
 
     def _build_ui(self):
-        self.setStyleSheet(STYLE.replace("__CHECK_URL__", _make_check_png()))
+        self.setStyleSheet(theme.page_qss(_make_check_png()))
         body = QHBoxLayout(self)
         body.setContentsMargins(12, 2, 12, 12)  # 顶部紧贴标签栏,故上边距小于其余三边
         body.setSpacing(12)
@@ -448,7 +287,7 @@ class SendReceivePage(QWidget):
         self.open_btn.clicked.connect(self.toggle_port)
 
         self.status_label = QLabel("● 已关闭")
-        self.status_label.setStyleSheet(STATUS_CLOSED_STYLE)
+        self.status_label.setStyleSheet(theme.pill(False))
 
         grid.addWidget(QLabel("连接"), 0, 0)
         grid.addWidget(self.conn_type_combo, 0, 1)
@@ -769,8 +608,8 @@ class SendReceivePage(QWidget):
             w.setEnabled(not opened)
         self.open_btn.setText("关闭" if opened else "打开")
         self.status_label.setText("● 已打开" if opened else "● 已关闭")
-        self.status_label.setStyleSheet(STATUS_OPEN_STYLE if opened else STATUS_CLOSED_STYLE)
-        self.open_btn.setStyleSheet(BTN_DANGER_STYLE if opened else "")
+        self.status_label.setStyleSheet(theme.pill(opened))
+        self.open_btn.setStyleSheet(theme.DANGER_BTN if opened else "")
 
     def open_net(self):
         mode = self._net_mode()
@@ -797,9 +636,9 @@ class SendReceivePage(QWidget):
             # 连接建立前暂不能发送
             self.send_btn.setEnabled(False)
             self.status_label.setText("● 连接中…")
-            self.status_label.setStyleSheet(STATUS_CLOSED_STYLE)
+            self.status_label.setStyleSheet(theme.pill(False))
             self.open_btn.setText("关闭")
-            self.open_btn.setStyleSheet(BTN_DANGER_STYLE)
+            self.open_btn.setStyleSheet(theme.DANGER_BTN)
         else:
             self._set_conn_ui_open(True)
             self.send_btn.setEnabled(True)

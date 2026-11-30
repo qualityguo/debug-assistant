@@ -18,79 +18,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import plugins
-
-# 参考 Tabby 风格:浅灰底 + 胶囊标签(激活蓝底白字)+ 圆形蓝色加号,加号紧跟最后一个标签
-STYLE = """
-QMainWindow, QStatusBar { background: #f2f4f8; }
-QStatusBar {
-    color: #8a93a3;
-    font-size: 8px;
-    min-height: 8px;
-    max-height: 9px;
-}
-
-/* ---------- 标签栏 ---------- */
-QTabBar {
-    background: transparent;
-    font-size: 15px;
-}
-QTabBar::tab {
-    background: #e4e8f0;
-    color: #3c4452;
-    border-radius: 8px;
-    padding: 4px 10px 4px 14px;
-    margin: 2px 0 2px 0;
-    min-width: 64px;
-}
-QTabBar::tab:selected {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                stop:0 #2e80f2, stop:1 #1a6ae0);
-    color: #ffffff;
-}
-QTabBar::tab:hover:!selected { background: #d8deea; }
-
-/* 标签关闭按钮:自建 QToolButton 替换 Qt 自动创建的(见 _attach_close_button),
-   图标按选中态由代码切换白/灰 */
-QToolButton#close_btn {
-    background: transparent;
-    border: none;
-    border-radius: 7px;
-    padding: 0;
-}
-QToolButton#close_btn:hover { background: rgba(128, 140, 160, 0.25); }
-
-/* ---------- 加号按钮 ---------- */
-QPushButton#plus_btn {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                stop:0 #2e80f2, stop:1 #1a6ae0);
-    color: #ffffff;
-    border: none;
-    border-radius: 13px;
-    font-size: 17px;
-    font-weight: bold;
-    padding: 0;
-}
-QPushButton#plus_btn:hover { background: #1a6ae0; }
-QPushButton#plus_btn:pressed { background: #1557b0; }
-
-/* ---------- 加号插件选择菜单 ---------- */
-QMenu {
-    background: #ffffff;
-    color: #333333;
-    border: 1px solid #d5dae2;
-    border-radius: 8px;
-    padding: 4px;
-}
-QMenu::item {
-    padding: 6px 24px 6px 12px;
-    border-radius: 5px;
-}
-QMenu::item:selected {
-    background: #f5f9ff;
-    color: #1a73e8;
-}
-"""
+from . import plugins, theme
 
 
 def _make_close_icon(color: str) -> QIcon:
@@ -120,7 +48,8 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(660, 440)  # 低于此尺寸时侧栏滚动、收发区收缩,控件不变形
         self.settings = QSettings("debug-assistant", "debug-assistant")
         self._counters = {}  # 插件 key -> 本次会话已创建实例数,用于标签命名
-        self._close_icons = {"on": _make_close_icon("#ffffff"), "off": _make_close_icon("#8a93a3")}
+        c = theme.colors()
+        self._close_icons = {"on": _make_close_icon(c["icon_on"]), "off": _make_close_icon(c["icon_off"])}
 
         self._build_ui()
         self._restore_tabs()
@@ -140,7 +69,7 @@ class MainWindow(QMainWindow):
     # ---------- UI ----------
 
     def _build_ui(self):
-        self.setStyleSheet(STYLE)
+        self.setStyleSheet(theme.shell_qss())
         central = QWidget()
         root = QVBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
