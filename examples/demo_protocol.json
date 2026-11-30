@@ -1,0 +1,64 @@
+{
+  "name": "示例遥测遥控协议",
+  "header": "55 AA",
+  "tail": "0D 0A",
+  "byteorder": "little",
+  "commands": [
+    {
+      "name": "设置增益",
+      "code": "01",
+      "direction": "both",
+      "note": "下发增益与工作模式,设备回令确认",
+      "fields": [
+        {"name": "指令码", "type": "const", "value": "01"},
+        {"name": "长度", "type": "length", "size": 1, "include_header": false},
+        {"name": "增益", "type": "int", "size": 1, "min": 0, "max": 30, "default": 10},
+        {"name": "模式", "type": "enum", "size": 1,
+         "options": {"0": "工作", "1": "节能", "2": "待机"}, "default": 0,
+         "map": {"0": "工作", "1": "节能", "2": "待机"}},
+        {"name": "状态字", "type": "int", "size": 1, "min": 0, "max": 255,
+         "bits": {"7-4": "通道", "bit:0": "使能"}},
+        {"name": "校验", "type": "checksum", "method": "crc16", "skip_head": 2}
+      ]
+    },
+    {
+      "name": "复位",
+      "code": "02",
+      "direction": "tx",
+      "note": "无参数指令,直接发送",
+      "fields": [
+        {"name": "指令码", "type": "const", "value": "02"},
+        {"name": "长度", "type": "length", "size": 1, "include_header": false},
+        {"name": "保留", "type": "reserved", "size": 1, "fill": 0},
+        {"name": "校验", "type": "checksum", "method": "sum", "skip_head": 2}
+      ]
+    },
+    {
+      "name": "查询状态",
+      "code": "03",
+      "direction": "both",
+      "fields": [
+        {"name": "指令码", "type": "const", "value": "03"},
+        {"name": "电压", "type": "int", "size": 2, "min": 0, "max": 65535,
+         "map": {"0": "未采集"}},
+        {"name": "温度", "type": "int", "size": 1, "min": -40, "max": 125, "default": 25},
+        {"name": "校验", "type": "checksum", "method": "xor", "skip_head": 2}
+      ]
+    },
+    {
+      "name": "下发参数块",
+      "code": "04",
+      "direction": "tx",
+      "note": "演示字符串/字节/浮点/BCD 字段",
+      "fields": [
+        {"name": "指令码", "type": "const", "value": "04"},
+        {"name": "长度", "type": "length", "size": 1, "include_header": false},
+        {"name": "设备名", "type": "str", "size": 8, "encoding": "ascii", "default": "DEV01"},
+        {"name": "掩码", "type": "bytes", "size": 4, "default": "FF 00 FF 00"},
+        {"name": "系数", "type": "float", "size": 4, "default": 1.5},
+        {"name": "序号", "type": "bcd", "size": 2, "default": 1234},
+        {"name": "校验", "type": "checksum", "method": "crc16", "skip_head": 2}
+      ]
+    }
+  ]
+}

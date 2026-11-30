@@ -308,7 +308,7 @@ check("重启恢复上次标签", shell2.tabs.count() == 3
 
 # 加号菜单:列出全部插件,点选新建对应实例
 menu = shell2._plus_menu()
-check("加号菜单列出 收发/终端", [a.text() for a in menu.actions()] == ["收发", "终端"])
+check("加号菜单列出 收发/终端/指令", [a.text() for a in menu.actions()] == ["收发", "终端", "指令"])
 n = shell2.tabs.count()
 menu.actions()[0].trigger()
 check("加号选收发新建", shell2.tabs.count() == n + 1

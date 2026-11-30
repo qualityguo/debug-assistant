@@ -5,6 +5,7 @@
 shutdown()/is_connected 成员),然后在文件末尾 register 一行即可。
 """
 
+from .protocol_page import ProtocolPage
 from .send_receive import SendReceivePage
 from .terminal import TerminalPage
 
@@ -38,3 +39,4 @@ def all_plugins() -> list:
 
 register(PagePlugin("send_receive", "收发", SendReceivePage))
 register(PagePlugin("terminal", "终端", TerminalPage))
+register(PagePlugin("protocol", "指令", ProtocolPage))
